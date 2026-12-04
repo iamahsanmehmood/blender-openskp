@@ -275,6 +275,15 @@ def _get_or_build_surface_group(material_index, gltf_mat, material_cache, textur
     return entry
 
 
+def _remove_default_bsdf(nt):
+    """Removes the Principled BSDF that Blender adds to a new material's node
+    tree. Found by node type, not name: Blender translates default node names
+    into the interface language (e.g. "BSDF - Pré-fundamentado" in Portuguese),
+    so a lookup by the English name misses it (#47)."""
+    for node in [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"]:
+        nt.nodes.remove(node)
+
+
 def _get_or_build_material(material_index, gltf_materials, material_cache, textures, image_cache):
     """Returns the Blender Material for gltf_materials[material_index],
     building it once per unique index and wiring it to the shared per-material
@@ -296,9 +305,7 @@ def _get_or_build_material(material_index, gltf_materials, material_cache, textu
     mat["openskp_initial_diffuse"] = [lr, lg, lb, a]
 
     nt = mat.node_tree
-    default_bsdf = nt.nodes.get("Principled BSDF")
-    if default_bsdf is not None:
-        nt.nodes.remove(default_bsdf)
+    _remove_default_bsdf(nt)
 
     group_tree, has_cutout_alpha, is_translucent = _get_or_build_surface_group(
         material_index, gltf_mat, material_cache, textures, image_cache
@@ -509,9 +516,7 @@ def _get_or_build_pair_material(front_index, back_index, gltf_materials, materia
     mat["openskp_initial_diffuse"] = [lr, lg, lb, a]
 
     nt = mat.node_tree
-    default_bsdf = nt.nodes.get("Principled BSDF")
-    if default_bsdf is not None:
-        nt.nodes.remove(default_bsdf)
+    _remove_default_bsdf(nt)
 
     front_tree, front_alpha, front_trans = _get_or_build_surface_group(
         front_index, front, material_cache, textures, image_cache
