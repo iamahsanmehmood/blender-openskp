@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 - feat(import,export): build one shared shader node group per SketchUp material across single-sided and `Front | Back` materials, and read colours and textures from it on export (#41)
 - fix(import): remove Blender's default Principled BSDF from imported materials when Blender's interface isn't in English (#47)
+- docs: rewrite the README around installing, the import options, what carries over on import and export, limitations and troubleshooting (#50)
 
 ## [0.4.0] - 2026-11-26
 
