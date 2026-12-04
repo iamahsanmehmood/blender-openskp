@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(export): write SketchUp's Hide flag for groups and components imported hidden and still hidden in Blender
+
 ## [0.6.0] - 2026-12-04
 
 - chore: bundle openskp 1.8.0 (#52)
