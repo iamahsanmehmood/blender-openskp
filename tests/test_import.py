@@ -2554,6 +2554,52 @@ def check_per_material_shader_node_groups():
     print("per-material shader node groups (#41): shared group, Front | Back 2 groups, live edit & export - OK")
 
 
+def check_localized_default_node_names():
+    """With Blender's interface in another language and "Translate New Data" on,
+    a new material's default node is named in that language ("BSDF -
+    Pré-fundamentado" in Portuguese), not "Principled BSDF". The importer must
+    still remove it, so materials hold only the per-material group(s) (#47)."""
+    import tempfile
+    import openskp
+
+    view = bpy.context.preferences.view
+    old_language, old_translate = view.language, view.use_translate_new_dataname
+    try:
+        view.language = "pt_BR"
+        view.use_translate_new_dataname = True
+        probe = bpy.data.materials.new("openskp_locale_probe")
+        probe.use_nodes = True
+        probe_names = [n.name for n in probe.node_tree.nodes if n.type == "BSDF_PRINCIPLED"]
+        bpy.data.materials.remove(probe)
+        assert probe_names and probe_names != ["Principled BSDF"], f"locale not applied: {probe_names}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skp = os.path.join(tmp, "localized.skp")
+            builder = openskp.SkpBuilder()
+            crimson = builder.add_material("Crimson", (210, 25, 35, 255))
+            cobalt = builder.add_material("Cobalt", (25, 70, 210, 255))
+            builder.add_face([(0, 0, 0), (20, 0, 0), (20, 20, 0), (0, 20, 0)], material=crimson, back_material=crimson)
+            builder.add_face([(25, 0, 0), (45, 0, 0), (45, 20, 0), (25, 20, 0)], material=crimson, back_material=cobalt)
+            builder.save(skp)
+
+            _reset_empty_scene()
+            import_skp.import_skp(skp)
+    finally:
+        view.language = old_language
+        view.use_translate_new_dataname = old_translate
+
+    expected = {
+        "Crimson": {"GROUP", "OUTPUT_MATERIAL"},
+        "Crimson | Cobalt": {"GROUP", "NEW_GEOMETRY", "MIX_SHADER", "OUTPUT_MATERIAL"},
+    }
+    for name, types in expected.items():
+        nodes = bpy.data.materials[name].node_tree.nodes
+        stray = [n.name for n in nodes if n.type == "BSDF_PRINCIPLED"]
+        assert not stray, f"{name}: default node left behind under pt_BR: {stray}"
+        assert {n.type for n in nodes} == types, f"{name}: {sorted(n.type for n in nodes)}"
+    print(f"localized default node names (#47): removed {probe_names[0]!r} - OK")
+
+
 def main():
     check_missing_bundled_library_is_a_clear_error()
     checked = 0
@@ -2584,6 +2630,7 @@ def main():
     check_flat_multi_material_surface_keeps_front_paint()
     check_curve_welding_and_stacked_faces_validate()
     check_per_material_shader_node_groups()
+    check_localized_default_node_names()
     print("test_import: all fixtures OK (including source-geometry discoverability and linked duplicates)")
 
 
