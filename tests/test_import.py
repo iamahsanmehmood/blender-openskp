@@ -1739,6 +1739,22 @@ def _scene_snapshot():
     return colls, objs, meshes
 
 
+def _unhide_for_baseline(snapshot):
+    """``(snapshot, names)``: the snapshot as it would be without hiding the
+    placements that are hidden in SketchUp, and the names of the objects that
+    were hidden for that."""
+    colls, objs, meshes = snapshot
+    unhidden = []
+    out = []
+    for o in objs:
+        if o[7] or o[8]:
+            unhidden.append(o[0])
+            props = [kv for kv in o[9] if kv[0] != "sketchup_hidden"]
+            o = (*o[:7], False, False, props)
+        out.append(o)
+    return (colls, out, meshes), unhidden
+
+
 def _reset_empty_scene():
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -1810,6 +1826,15 @@ def check_linked_duplicates_off_matches_main():
                     _collect_rids(ch)
 
             _collect_rids(sc_ref.scene_hierarchy)
+            hidden_nodes = []
+
+            def _collect_hidden(nd):
+                if nd.hidden:
+                    hidden_nodes.append(nd.name)
+                for ch in nd.children:
+                    _collect_hidden(ch)
+
+            _collect_hidden(sc_ref.scene_hierarchy)
             unpainted_back_tris = sum(
                 len(p.indices) // 3
                 for r in sc_ref.mesh_resources
@@ -1849,11 +1874,14 @@ def check_linked_duplicates_off_matches_main():
 
                 _reset_empty_scene()
                 st_curr = import_skp.import_skp(fpath, keep_hierarchy=kh)
-                snap_curr = _scene_snapshot()
+                snap_curr, unhidden = _unhide_for_baseline(_scene_snapshot())
+                # Placements hidden in SketchUp import hidden, which the baseline didn't do
+                # (check_hidden_placements_import_hidden tests which ones).
+                assert bool(unhidden) == bool(hidden_nodes), (fname, kh, unhidden, hidden_nodes)
 
                 _reset_empty_scene()
                 st_explicit = import_skp.import_skp(fpath, keep_hierarchy=kh, linked_duplicates=False)
-                snap_explicit = _scene_snapshot()
+                snap_explicit, _ = _unhide_for_baseline(_scene_snapshot())
                 assert st_explicit == st_curr and snap_explicit == snap_curr, f"{fname} (kh={kh}): explicit False differs"
 
                 expected_st = {
@@ -2155,11 +2183,11 @@ def check_linked_duplicates_import():
     synth_skp = os.path.join(FIXTURES_DIR, "linked_duplicates", "inherited_paint_2021.skp")
     _scan_fixture_no_private_paths(synth_skp)
 
-    # Reference world geometry from linked_duplicates=False (HiddenInst stays visible, matching main)
+    # Reference world geometry from linked_duplicates=False (HiddenInst is hidden in both)
     _reset_empty_scene()
     import_skp.import_skp(synth_skp, keep_hierarchy=True, linked_duplicates=False)
     synth_ref_tris = _evaluated_world_triangles()
-    assert len(synth_ref_tris) == 20, len(synth_ref_tris)  # 5 visible placements x 4 triangles
+    assert len(synth_ref_tris) == 16, len(synth_ref_tris)  # 4 visible placements x 4 triangles
 
     _reset_empty_scene()
     st_inh = import_skp.import_skp(synth_skp, keep_hierarchy=True, linked_duplicates=True)
@@ -2182,11 +2210,12 @@ def check_linked_duplicates_import():
     assert red_a.data is not unp_mir.data
     assert blue_sc.data is not unp_mir.data
 
-    # Mirrored determinants (< 0), non-uniform scale, visible HiddenInst, and hidden tag preserved
+    # Mirrored determinants (< 0), non-uniform scale, HiddenInst hidden as in SketchUp, and hidden tag preserved
     assert red_mir.matrix_world.determinant() < 0.0
     assert unp_mir.matrix_world.determinant() < 0.0
     assert abs(blue_sc.matrix_world.determinant() - 1.5) < 1e-5
-    assert not hid_inst.hide_viewport and not hid_inst.hide_render and hid_inst.visible_get()
+    assert hid_inst.hide_viewport and hid_inst.hide_render and not hid_inst.visible_get()
+    assert hid_inst.get("sketchup_hidden") is True
     hid_coll = bpy.data.collections["HiddenTag"]
     assert hid_coll.hide_viewport and hid_coll.hide_render
     assert not hid_tag_obj.visible_get()
@@ -2830,6 +2859,51 @@ def check_recoloured_textures_need_no_pillow():
     print(f"recoloured textures: tinted, no note about Pillow (Pillow in this Blender: {has_pillow}) - OK")
 
 
+def check_hidden_placements_import_hidden():
+    """A group or component hidden in SketchUp imports hidden in viewports and
+    renders, and so does everything inside it, because Blender doesn't hide an
+    object's children with it. Only the placement that is itself hidden is
+    marked ``sketchup_hidden``. Checked in all three import modes on
+    sdk_scene_hidden_back_uv_2021.skp, made with SketchUp's own library."""
+    path = os.path.join(FIXTURES_DIR, "sdk_scene_hidden_back_uv_2021.skp")
+    hidden_itself = {"HiddenCompInst", "InnerHiddenInst", "HiddenOuterInst", "HiddenGroup"}
+    inside_hidden = {"InnerVisibleInst"}  # visible itself, inside HiddenOuterInst
+    visible = {"VisibleOuterInst", "MixedCopyA", "MixedCopyB", "PaintedParentInst"}
+    modes = {
+        "flat": {},
+        "keep_hierarchy": {"keep_hierarchy": True},
+        "linked_duplicates": {"linked_duplicates": True},
+    }
+    for mode, options in modes.items():
+        _reset_empty_scene()
+        import_skp.import_skp(path, **options)
+        bpy.context.view_layer.update()
+        placed = {}
+        for obj in bpy.data.objects:
+            if obj.users_collection and not any(c.name.endswith("(source geometry)") for c in obj.users_collection):
+                placed.setdefault(_base_name(obj.name), []).append(obj)
+        for name in hidden_itself | inside_hidden | visible:
+            if name not in placed:
+                # A placement with nothing of its own and nothing kept around it has no object.
+                assert mode == "flat" and name in {"HiddenOuterInst", "VisibleOuterInst"}, (mode, name, sorted(placed))
+                continue
+            for obj in placed[name]:
+                want_hidden = name not in visible
+                assert obj.hide_viewport == want_hidden and obj.hide_render == want_hidden, (
+                    mode, obj.name, obj.hide_viewport, obj.hide_render
+                )
+                assert obj.visible_get() != want_hidden, (mode, obj.name)
+                assert bool(obj.get("sketchup_hidden")) == (name in hidden_itself), (mode, obj.name)
+        # Nothing else is hidden: the root's own faces and the parts of visible placements.
+        stray = [
+            o.name for o in bpy.data.objects
+            if (o.hide_viewport or o.hide_render) and _base_name(o.name) not in hidden_itself | inside_hidden
+            and o.parent is None
+        ]
+        assert not stray, (mode, stray)
+    print("placements hidden in SketchUp: hidden with what is inside them, in all three modes - OK")
+
+
 def check_handled_library_notes_are_not_reported():
     import logging
 
@@ -2863,6 +2937,7 @@ def main():
     check_text_labels_follow_their_leader()
     check_one_texture_placed_differently_on_each_side()
     check_recoloured_textures_need_no_pillow()
+    check_hidden_placements_import_hidden()
     check_library_warnings_are_collected()
     check_handled_library_notes_are_not_reported()
     check_import_reports_no_warnings_for_a_clean_file()

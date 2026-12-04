@@ -1058,6 +1058,35 @@ def _get_or_build_curve_collection(
     return coll
 
 
+def _hide_placed_object(obj, node, hidden, stats):
+    """Marks ``obj`` to be hidden in viewports and renders when its placement,
+    or one it is inside, is hidden in SketchUp (``InstancedNode.hidden``,
+    openskp 1.8.0). Blender doesn't hide an object's children with it, so
+    everything placed under a hidden placement is hidden too. Only the
+    placement that is itself hidden gets ``sketchup_hidden``.
+
+    The hiding itself waits for _hide_marked_objects: Blender leaves an object
+    that is disabled in viewports out of its updates, so a parented one would
+    keep a world matrix that was never computed."""
+    if not hidden:
+        return
+    stats.setdefault("_objects_to_hide", []).append(obj)
+    if getattr(node, "hidden", None):
+        obj["sketchup_hidden"] = True
+
+
+def _hide_marked_objects(stats, context):
+    """Hides the objects _hide_placed_object marked, after one update so each
+    keeps its correct world matrix."""
+    objects = stats.pop("_objects_to_hide", None)
+    if not objects:
+        return
+    context.view_layer.update()
+    for obj in objects:
+        obj.hide_viewport = True
+        obj.hide_render = True
+
+
 def _place_node(
     node,
     parent_matrix,
@@ -1077,6 +1106,7 @@ def _place_node(
     parent_object=None,
     is_root=False,
     node_parents=None,
+    hidden=False,
 ):
     """Walks one InstancedNode, placing an Empty (collection-instance) for
     its own mesh_resource_id and/or curve_resource_id (a definition can
@@ -1103,10 +1133,12 @@ def _place_node(
     world_matrix = parent_matrix @ local_matrix
     world_bl = _YUP_TO_ZUP @ world_matrix
     sketchup_layer_coll = _get_or_build_layer_collection(node.layer, layer_collection_cache, root_collection)
+    hidden = hidden or bool(getattr(node, "hidden", False))
 
     def place(obj, parent):
         """``parent`` is ``(object, its world matrix)`` or None."""
         sketchup_layer_coll.objects.link(obj)
+        _hide_placed_object(obj, node, hidden, stats)
         if keep_hierarchy and parent is not None:
             # matrix_basis is stored as loc/rot/scale and can't hold shear (a
             # rotated child inside a non-uniformly scaled component); whatever
@@ -1183,6 +1215,7 @@ def _place_node(
             keep_hierarchy,
             own_parent,
             node_parents=node_parents,
+            hidden=hidden,
         )
 
 
@@ -1247,6 +1280,7 @@ def _place_node_linked_duplicates(
     parent_object=None,
     is_root=False,
     node_parents=None,
+    hidden=False,
 ):
     """Places one ``InstancedNode`` for ``linked_duplicates=True`` (#35):
     - Component parts become ``MESH`` objects sharing their ``bpy.types.Mesh``
@@ -1265,10 +1299,12 @@ def _place_node_linked_duplicates(
     sketchup_layer_coll = _get_or_build_layer_collection(node.layer, layer_collection_cache, root_collection)
 
     is_group = bool(node_meta.get(id(node), False))
+    hidden = hidden or bool(getattr(node, "hidden", False))
 
     def place_zup(obj, parent):
         sketchup_layer_coll.objects.link(obj)
         obj["openskp_zup_frame"] = True
+        _hide_placed_object(obj, node, hidden, stats)
         if parent is not None:
             local = parent[1].inverted_safe() @ world_zup
             obj.parent = parent[0]
@@ -1492,6 +1528,7 @@ def _place_node_linked_duplicates(
             keep_hierarchy=keep_hierarchy,
             parent_object=own_parent,
             node_parents=node_parents,
+            hidden=hidden,
         )
 
 
@@ -2547,6 +2584,7 @@ def import_skp(
     # sources_collection uses below: a hidden layer is still meant to be a
     # normal, working part of the scene (just not shown right now), unlike
     # sources_collection's deliberately-excluded master geometry.
+    _hide_marked_objects(stats, context)
     stats["unique_layers"] = len(layer_collection_cache)
     stats["hidden_layers"] = 0
     for name, coll in layer_collection_cache.items():

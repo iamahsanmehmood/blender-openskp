@@ -1495,7 +1495,7 @@ def test_linked_duplicates_export_round_trip():
         assert sig_nhid[0] == 22, sig_nhid
         assert_matches_depsgraph(m_nhid, tmp, "nested_brackets_hidden")
 
-        # --- 3. Instance-inherited paint round-trip (inherited_paint_2021.skp: 5 visible placements, matching main) ---
+        # --- 3. Instance-inherited paint round-trip (inherited_paint_2021.skp: 4 visible placements) ---
         paint_src = os.path.join(fixtures_dir, "linked_duplicates", "inherited_paint_2021.skp")
         paint_rt = os.path.join(tmp, "panel_inherited_rt.skp")
 
@@ -1503,12 +1503,13 @@ def test_linked_duplicates_export_round_trip():
         import_skp.import_skp(paint_src, bpy.context, keep_hierarchy=True, linked_duplicates=True)
         bpy.context.view_layer.update()
         vis_panels = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.visible_get()]
-        # Visible placements: RedA, RedMirroredX, HiddenInst (share 1 Red mesh),
-        # BlueScaled (1 Blue mesh), UnpaintedMirroredZ (1 unpainted mesh); OnHiddenTag is in hidden HiddenTag.
-        assert len(vis_panels) == 5 and len({o.data for o in vis_panels}) == 3
+        # Visible placements: RedA, RedMirroredX (share 1 Red mesh), BlueScaled (1 Blue mesh),
+        # UnpaintedMirroredZ (1 unpainted mesh). HiddenInst is hidden in SketchUp and OnHiddenTag is
+        # on the hidden tag HiddenTag, so neither is visible and neither is exported.
+        assert len(vis_panels) == 4 and len({o.data for o in vis_panels}) == 3
 
         st_paint = export_skp.export_skp(paint_rt, bpy.context)
-        assert st_paint["definitions_written"] == 3 and st_paint["instances_written"] == 5, st_paint
+        assert st_paint["definitions_written"] == 3 and st_paint["instances_written"] == 4, st_paint
         m_prt = openskp.SkpFile.open(paint_rt).parse()
         assert {tuple(m.color[:3]) for m in m_prt.materials} == {(220, 30, 40), (30, 80, 220)}
         want_paint_sig = assert_matches_depsgraph(m_prt, tmp, "inherited_paint_rt")
@@ -1517,7 +1518,7 @@ def test_linked_duplicates_export_round_trip():
         import_skp.import_skp(paint_rt, bpy.context, keep_hierarchy=True, linked_duplicates=True)
         bpy.context.view_layer.update()
         panel_reimp = [o for o in bpy.context.scene.objects if o.type == "MESH"]
-        assert len(panel_reimp) == 5 and len({o.data for o in panel_reimp}) == 3
+        assert len(panel_reimp) == 4 and len({o.data for o in panel_reimp}) == 3
         dg_paint_reimp = os.path.join(tmp, "dg_paint_reimp.skp")
         _depsgraph_export_scene_to_skp(dg_paint_reimp, bpy.context)
         got_paint_reimp = _model_world_face_signature(openskp.SkpFile.open(dg_paint_reimp).parse())

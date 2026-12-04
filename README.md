@@ -176,6 +176,11 @@ A few details:
 
 - **Tags** become collections, one per tag. A tag that is hidden in SketchUp
   imports with its collection hidden: off by default, one click to show.
+- **Hidden groups and components** (SketchUp's *Hide*) import hidden in
+  viewports and renders, together with everything inside them; the hidden
+  placement itself carries a `sketchup_hidden` property. Hidden faces are left
+  out. Export doesn't write the hidden flag yet, so hidden objects are not
+  exported.
 - **Scenes** become cameras in a `Scenes` collection, named after the scene
   tabs. Scenes that don't save a camera position (tag-only or shadow-only
   scenes) are skipped.
