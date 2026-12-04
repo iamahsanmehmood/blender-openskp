@@ -5,23 +5,33 @@
 [![Downloads](https://img.shields.io/github/downloads/iamahsanmehmood/blender-openskp/total?label=downloads)](https://github.com/iamahsanmehmood/blender-openskp/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/iamahsanmehmood/blender-openskp?style=social)](https://github.com/iamahsanmehmood/blender-openskp)
 
-Native SketchUp (`.skp`) import **and export** for Blender — built on
-[OpenSKP](https://github.com/iamahsanmehmood/openskp), an MIT-licensed,
-from-scratch `.skp` reader/writer. No Trimble SDK, no SketchUp
-installation — pure Python, bundled as a wheel directly into this addon.
-Built as a standalone [Extension](https://docs.blender.org/manual/en/latest/advanced/extensions/getting_started.html)
-(Blender 4.2.4+), independent of any one BIM add-on's own codebase — see
-[Why standalone](#why-standalone) below.
+Open SketchUp (`.skp`) files in Blender, and save Blender scenes as `.skp`,
+without SketchUp installed. Built on [OpenSKP](https://github.com/iamahsanmehmood/openskp),
+an open-source (MIT) reader and writer for the SketchUp file format.
+Everything it needs is bundled, so it works offline right after you install it.
 
-This addon's own integration code is GPL-3.0-or-later (required for
-every add-on on the [Blender Extensions Platform](https://extensions.blender.org/)
-- confirmed directly against a real upload, not assumed from the docs
-alone: MIT is rejected outright, no permissive-license option exists for
-an add-on using the `bpy` API). The bundled OpenSKP wheel underneath
-stays MIT - a permissive license can always be incorporated into a GPL
-project, just not the other way around, so this doesn't affect OpenSKP
-itself or the [FreeCAD addon](https://github.com/iamahsanmehmood/freecad-openskp),
-which both remain MIT.
+- **Import** SketchUp 2021+ files and classic files from SketchUp 4 to 2020:
+  geometry, components and groups, materials and textures, tags, scenes, and
+  optionally texts and dimensions.
+- **Export** meshes, collection instances and materials to a `.skp` file that
+  opens in SketchUp 2017 and later.
+
+## Contents
+
+- [Featured](#featured)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Import options](#import-options)
+- [What carries over](#what-carries-over)
+- [Working with imported models](#working-with-imported-models)
+- [Exporting](#exporting)
+- [Limitations](#limitations)
+- [Compatibility](#compatibility)
+- [Troubleshooting](#troubleshooting)
+- [How it's tested](#how-its-tested)
+- [Related projects](#related-projects)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## Featured
 
@@ -42,315 +52,250 @@ This add-on has been covered by [Blender 3D Architect](https://www.youtube.com/@
 </tr>
 </table>
 
-## What it does
+## Install
 
-**Import** parses a `.skp` file via OpenSKP's `build_instanced_scene()` —
-which keeps each unique component/group *definition*'s geometry as one
-local-space mesh, separate from the list of everywhere it's placed —
-rather than baking every placement into its own copy of the vertex data.
-That maps directly onto Blender's own collection-instancing model: one
-Collection per unique definition (built exactly once), referenced by an
-Empty (`instance_type='COLLECTION'`) per placement. A component placed
-1,000 times costs one mesh object, not 1,000, and editing that one mesh
-updates every placement at once — matching how SketchUp's own components
-behave, and a real architectural improvement over a flat triangle-soup
-import.
+**From Blender (easiest):** the add-on is on the official
+[Blender Extensions Platform](https://extensions.blender.org/add-ons/openskp-import-export/).
+In Blender, open **Edit → Preferences → Get Extensions**, search for
+**OpenSKP**, and click **Install**.
 
-**Export** (File → Export → SketchUp) writes selected objects (or every
-visible object when nothing exportable is selected) to a native `.skp` file,
-preserving component structure (#28): each instanced Collection (including child
-collections, `instance_offset`, and parented objects) and each imported *Keep
-SketchUp Hierarchy* group/component Empty tree is written once in bottom-up
-order as a SketchUp component definition, and each placement Empty
-(`instance_type='COLLECTION'` or imported hierarchy group Empty) becomes a
-component instance carrying its 4x4 transform (position, rotation, non-uniform
-scale and mirroring) and SketchUp tag (Collection membership). Standalone mesh
-objects outside instanced definitions (including meshes parented under ordinary
-Blender Empties or armatures, and visible collections that are also instanced)
-stay loose geometry at the file's root, keeping planar n-gons whole and
-triangulating only genuinely non-planar faces (see `tests/test_export.py`).
-Active mesh modifiers (including Geometry Nodes and `Set Material`) are
-evaluated and applied on export.
+**From a zip:**
 
-**Layer export**: each exported object's own Collection becomes its
-SketchUp layer/tag — the first Collection it's linked into other than the
-scene's own default ones (Blender has no native "tag" concept; a named
-Collection is its closest equivalent, and the same convention glTF/FBX/USD
-exporters already use). An object left in the default, unrenamed
-`Collection` exports to SketchUp's own default layer, same as before this
-existed — organizing objects into named Collections is what opts them
-into a real tag on export.
+1. Download a zip:
+   - the [latest release](https://github.com/iamahsanmehmood/blender-openskp/releases/latest), or
+   - the latest `main` (green **Code** button → **Download ZIP**), if you need
+     a fix that hasn't been released yet. It installs the same way.
+2. In Blender, open **Edit → Preferences → Get Extensions**, click the
+   dropdown at the top right, choose **Install from Disk**, and pick the zip.
 
-**Material export**: each polygon's own material slot
-(`poly.material_index` into `obj.data.materials`) becomes a real SketchUp
-material, read from the Material's `diffuse_color` (works whether or not
-the material has a node tree, unlike reading the Principled BSDF's Base
-Color directly). One SketchUp material per unique Blender `Material`
-datablock — the same material reused across several objects exports
-once, not once per object. A polygon with no material slot exports
-unpainted, same as before this existed. Solid colors only, matching
-import's own scope — no texture export.
+There is no separate dependency step. The libraries OpenSKP needs
+(`mapbox_earcut`, `shapely`, `defusedxml`) ship inside the package as
+[Python wheels](https://docs.blender.org/manual/en/latest/advanced/extensions/python_wheels.html),
+and Blender installs them with the add-on.
 
-**Materials** (import only, for now) carry over too: each face's resolved
-color and opacity — SketchUp's per-face material, or its layer/definition
-default when a face has none set directly — becomes a real Blender
-Material (Principled BSDF, transparency enabled when the source material
-has alpha < 1), assigned per-polygon on the mesh so a multi-colored
-component keeps its per-face colors, not one flat color for the whole
-object. Reuses OpenSKP's own glTF-style material resolution
-(`InstancedScene.gltf_materials` / `LocalPrimitive.material_index`) rather
-than reimplementing SketchUp's material-inheritance rules here.
+## Quick start
 
-- **Names**: each Blender material is named after its SketchUp material
-  (with OpenSKP 1.6+; older versions give `openskp_material_N`).
+**Import:** **File → Import → SketchUp (.skp)**, pick a file, and set the
+options in the side panel of the file browser ([below](#import-options)).
+When it finishes, the status bar shows what was imported, for example
+`Imported 12 unique meshes (40 placed), 3 loose-edge groups (3 placed), 2 scene cameras`.
+
+**Export:** select the objects to export, or select nothing to export
+everything visible, then **File → Export → SketchUp (.skp)**. The status bar
+shows the number of faces, components and instances written.
+
+From Python:
+
+```python
+bpy.ops.import_scene.openskp(filepath="/path/to/model.skp", keep_hierarchy=True)
+bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
+```
+
+## Import options
+
+| Option | Default | What it does |
+|---|---|---|
+| **Keep SketchUp Hierarchy** | On | Keeps SketchUp's groups and components as a tree of parented Empties named after them, so the Outliner shows SketchUp's tree. Selecting, moving or hiding a whole sofa takes one click. Off: every placement sits at the top level. |
+| **Components as Linked Duplicates** | Off | Imports each component's parts as mesh objects that share one mesh (like **Alt+D** copies), placed directly in the scene. Off: components come in as collection instances (see [below](#components-and-where-to-edit-them)). |
+| **Import Annotations** | Off | Imports SketchUp texts and linear dimensions as Blender text objects and lines, in an `Annotations` collection under each tag. |
+| **Unpainted Faces** | Style Colours | How faces with no paint are coloured. **Style Colours**: the SketchUp style's front and back face colours. **Tag Colour**: each placement's tag colour, on both sides. |
+
+## What carries over
+
+| | Import | Export |
+|---|---|---|
+| **Faces** | Triangulated meshes, with holes cut correctly. Shared vertices are welded; UV seams are kept. | Planar polygons stay whole; only non-planar ones are triangulated. |
+| **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Not exported |
+| **Components and groups** | Collection instances, or linked duplicates; with the hierarchy as Empties | Collection instances, linked duplicates and imported hierarchy Empties become SketchUp components and instances, with position, rotation, scale and mirroring |
+| **Materials** (colour and opacity) | One material per SketchUp material, named after it, built on a shared shader node group | One SketchUp material per Blender material, including edits you make in the node group |
+| **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | Written as the image's average colour; the image itself isn't exported yet |
+| **Front and back paint** | Both sides, in one `Front \| Back` material | Front side only |
+| **Tags** (layers) | One collection per tag; hidden tags import hidden | Each object's collection becomes its tag |
+| **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Not exported |
+| **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Not exported |
+| **Modifiers** | | Active modifiers, including Geometry Nodes, are applied |
+| **Units** | Inches to metres | Metres to inches |
+
+## Working with imported models
+
+### Components, and where to edit them
+
+By default, each SketchUp component is built once and placed with
+**collection instances**. A component placed 1,000 times costs one mesh, and
+editing it updates every placement, as in SketchUp.
+
+What you see in the viewport is an Empty that shows the collection, so
+pressing **Tab** on it does nothing. The editable meshes live in the Outliner
+under **`<file name> (source geometry)`**, a collection excluded from the view
+layer so it doesn't render twice at the origin. Tick its checkbox, select
+the object inside, and press **Tab**.
+
+If you'd rather edit in place, turn on **Components as Linked Duplicates**.
+Each part is then a normal mesh object sharing its mesh with every copy: Tab
+into any copy and all of them update. An Empty is added only where a
+component contains other components or groups, so **Select → Select Grouped →
+Children** picks all of its parts.
+
+With **Keep SketchUp Hierarchy**, every placement also carries its
+definition name (`sketchup_definition`) and SketchUp GUID (`sketchup_guid`) as
+custom properties.
+
+### Materials
+
+Each SketchUp material becomes one **shader node group** named after it. The
+Blender materials on the faces use these groups:
+
+- a material painted on one or both sides uses its group;
+- a face painted differently on each side gets a material named
+  `Front | Back`, which mixes the two groups on **Geometry → Backfacing**, so
+  EEVEE and Cycles show each side's own paint. A back-side texture reads its
+  coordinates from a second UV layer, `UVMap_back`.
+
+To recolour a SketchUp material everywhere, open the group (select its node in
+the Shader Editor and press **Tab**) and change the colour or image inside.
+Every face that uses it changes, and export writes the new colour.
+
+A few details:
+
 - **Colours** are converted from SketchUp's sRGB to Blender's scene-linear
-  values (and back on export), so a grey looks the same grey as in
-  SketchUp instead of much lighter.
-- **Front and back paint**: a face painted differently on its two sides
-  is imported as one polygon whose material mixes the two paints on
-  Geometry > Backfacing (named `Front | Back`), so EEVEE and Cycles show
-  each side's own paint and nothing overlaps. By default (*Unpainted Faces:
-  Style Colours*), unpainted faces and unpainted sides receive the SketchUp
-  model style's front and back face colours (#16); switching *Unpainted Faces*
-  to *Tag Colour* (`unpainted_faces="tag"`) colours them with each placement's
-  SketchUp tag colour instead (per-face tag colours inside one mesh and
-  SketchUp's *Color by Tag* style toggle are not resolved by OpenSKP yet).
-  Solid shading cannot read
-  node trees, so it shows the painted side's colour when the other side is
-  unpainted, and the front paint when both sides are painted (or the style's
-  front colour when neither side is painted). A texture on
-  the back side is read from a second UV layer, `UVMap_back`. Shared vertices
-  across adjacent faces and loose-edge construction lines are welded on import
-  while preserving per-corner UV seams and keeping coplanar stacked faces valid.
-  Export writes
-  the front paint only; the back paint is not exported yet.
-- **Colorized textures** (SketchUp's `[Name]1` copies of a texture
-  recoloured in the Materials panel) are re-tinted toward their colour
-  with a Mix node labelled "SketchUp colorize" — an approximation of
-  SketchUp's own hue shift / tint, close on wood and fabric.
+  values and back, so a grey looks the same grey as in SketchUp.
+- **Solid view** can't read node trees. It shows the painted side's colour,
+  or the front paint when both sides are painted.
+- **Colorized textures** (SketchUp's recoloured copies of a texture) get a
+  Mix node labelled "SketchUp colorize". It approximates SketchUp's own hue
+  shift and is close on wood and fabric.
+- **Transparency:** textures with see-through pixels (fences, leaves) use
+  EEVEE's **Dithered** mode, so their holes show what's behind them from any
+  angle. Translucent colours such as glass use **Blended**, which is smoother.
+- **Texture formats:** PNG, JPEG, TIFF and TGA textures are packed into the
+  `.blend`, so nothing depends on a file path. A GIF texture is left out,
+  because Blender opens GIFs as movies. A left-out texture is reported, with
+  the material and format named.
 
-**Hierarchy**: with *Keep SketchUp Hierarchy* (on by default in the import
-dialog), SketchUp's own groups and components are kept as a tree of
-parented Empties named after them, so the Outliner shows SketchUp's tree:
-selecting, moving or hiding (Shift-click the eye) a whole sofa or person is
-one step instead of one per part. Each placement also carries its
-definition name (`sketchup_definition`) and instance GUID
-(`sketchup_guid`) as custom properties. Switch it off for the previous
-flat result, every placement at the top level.
+### Tags, scenes and annotations
 
-**Components as Linked Duplicates** (opt-in via *Components as Linked
-Duplicates*, off by default so existing workflows stay unchanged, #35):
-instead of Collection-Instance Empties backed by an excluded `<filename>
-(source geometry)` library collection, each component's parts are imported
-directly where they belong as `MESH` objects sharing one `Mesh` datablock
-(`Alt+D`-style linked duplicates — Tab into Edit Mode on any copy in context
-and every copy sharing that paint updates at once; placements that inherit
-different instance-level paints get distinct `Mesh` datablocks so one never
-repaints another). An `Empty` is created only when a component contains other
-components or groups, named after the component, with its own geometry and
-nested children parented under it so **Select → Select Grouped → Children**
-picks all its parts; SketchUp groups keep their own unshared meshes and follow
-*Keep SketchUp Hierarchy*. Export (#28/#36) recognises linked-duplicate component meshes, modified copies
-(sharing one SketchUp definition per evaluated mesh), group meshes, and nested
-component Empties, writing SketchUp definitions and instances back out.
+- **Tags** become collections, one per tag. A tag that is hidden in SketchUp
+  imports with its collection hidden: off by default, one click to show.
+- **Scenes** become cameras in a `Scenes` collection, named after the scene
+  tabs. Scenes that don't save a camera position (tag-only or shadow-only
+  scenes) are skipped.
+- **Annotations** (with **Import Annotations** on): texts become text objects
+  at their label points; each linear dimension becomes a line with its
+  measured length (or custom text) in metres, with witness lines when it has
+  an offset. Inside a component or group they are parented to its Empty, so
+  they move and hide with it. Screen texts, which have no 3D position, are
+  skipped and counted in the report.
 
-**Textured materials** (import only) carry over too: each mesh's own UV
-coordinates (already resolved by openskp per vertex, previously unread by
-this addon) land in a real UV layer, and a material with an image texture
-gets a real Image Texture node wired into Base Color (and Alpha, for an
-image with its own alpha channel) — built from the source file's own
-embedded image bytes, packed directly into the `.blend` so nothing
-depends on an external file path. A texture with its own alpha channel
-(a fence, a lattice, a leaf) gets EEVEE's **Dithered** render method, so
-its holes show what is behind them from every angle; flat translucent
-colours such as glass stay **Blended**, which is smooth where Dithered is
-grainy. Cycles ignores the setting. The same source image shared by
-several materials loads once, not once per material. SketchUp keeps a
-TIFF, TGA or GIF texture in the format it was imported in (BMP it converts to
-PNG), and a scene carries only PNG and JPEG unless the library is asked to
-keep the original: the bundled library (OpenSKP 1.7.0) can, so a TIFF or
-TGA texture comes in like any other, packed into the `.blend`. A GIF does not: Blender opens it as a movie, so a material with a
-GIF texture is built without it. When a texture is left out for any reason,
-the import says so: a warning in Blender's status bar and, with every
-message, in the console, naming the material or file and the format.
-Export doesn't
-write texture images back out yet — a textured material exports as its
-resolved solid color only, same as materials export always has.
+## Exporting
 
-**Scenes (cameras)** (import only) carry over as Blender `Camera` objects
-inside a `Scenes` Collection under the imported model's root Collection
-(#26): one camera per saved SketchUp scene (`InstancedScene.pages`), named
-after its scene tab, positioned and oriented from SketchUp's `eye`, `target`
-and `up` vectors (converted from inches to metres), configured as perspective
-(`PERSP`, vertical FOV matching `Page.fov`) or parallel (`ORTHO`, vertical
-frustum height matching `Page.ortho_height`), with the first scene set as the
-active `Scene.camera`. Scenes whose `Save Camera Location` flag is unchecked
-(`Page.use_camera is False`) are skipped so tag-only or shadow-only scenes do
-not create extra cameras.
+- **What is exported:** the selected objects, or every visible object when
+  nothing exportable is selected.
+- **Components:** each instanced collection, set of linked duplicates, or
+  imported hierarchy is written once as a SketchUp component, and each
+  placement as an instance of it. So a model you imported can be exported
+  back with its components intact: select the placed Empties, or nothing.
+- **Plain meshes** stay loose geometry at the top level of the file, even
+  when parented to an Empty or armature.
+- **Tags:** an object's collection becomes its SketchUp tag. Objects left in
+  the default, unrenamed `Collection` go to SketchUp's default tag.
+- **Materials:** each polygon's material becomes a SketchUp material, with
+  its colour and opacity; one SketchUp material per Blender material. A
+  polygon with no material is exported unpainted.
+- **File version:** SketchUp 2017 format, which opens in SketchUp 2017 and
+  every later version.
 
-**Annotations (texts and dimensions)** (import only, opt-in via *Import
-Annotations*, off by default so standard imports never run an extra model
-parse, #27): SketchUp positioned texts (`Definition.texts`) and linear
-dimensions (`Definition.dimensions` in both classic and 2021+ VFF files) import
-into an `Annotations` child Collection under each SketchUp
-tag's Collection. Texts become Blender `FONT` text objects placed at their
-world-space `label_point` without drawing a separate leader arrow line
-(`sketchup_anchor_m` records the anchor). Each linear dimension becomes a thin
-3D `CURVE` line paired with a centered `FONT` text object showing the custom
-override text (with `"<>"` replaced by the measured distance) or the placed
-world-space measured distance in metres, using `Dimension.offset_vector` (with
-witness lines) when the source dimension carries an offset and sitting directly
-on `a`–`b` otherwise. With *Keep SketchUp
-Hierarchy* on, annotations inside a component or group are parented to that
-placement's Empty so moving or hiding the component moves or hides its
-annotations with it. Screen texts (`leader_type == 0`), texts with no 3D
-position, and axis-constrained dimensions whose `a`–`b` segment is not parallel
-to the constraint axis are skipped rather than misplaced and counted in the
-import report; errors anywhere in the annotation pass are caught and reported
-once without stopping the geometry import.
+## Limitations
 
-**Layers** (SketchUp calls them "tags", import only) carry over too, as
-Collections: every placement lands in a Collection named for its own
-layer, one per distinct layer in the file, and a layer switched off in
-SketchUp (its own Tags panel) imports with that Collection's visibility
-(the same "eye"/camera icons a user can toggle in the Outliner) already
-switched off — not shown by default, but still a normal, working part of
-the scene, one click away from visible again. Verified against a real
-145-definition structural-framing production file: 13 distinct layers,
-2 genuinely hidden in the source file (cladding layers), both correctly
-imported hidden.
+**Export doesn't write yet:** texture images (a textured material exports as
+its average colour), back-side paint, scenes, texts and dimensions, and loose
+edges. Faces with holes are written as the polygons Blender has around the
+hole, not as one face with a hole.
 
-**Not yet carried over:** no hole reconstruction on export (Blender's
-mesh polygons have no native "outer boundary + holes" concept to read
-one back from, unlike a real B-rep). Texture images are import-only - a
-textured material exports as its resolved solid color, not the image.
+**Import:**
 
-**Editing imported geometry:** what you see placed in the viewport is a
-Collection-Instance Empty, not a mesh — pressing Tab on it does nothing
-on its own (an Empty has no mesh data of its own to edit). The real,
-editable master mesh for every unique definition lives in the Outliner
-under **`<filename> (source geometry)`**, deliberately excluded from the
-View Layer (so it doesn't render duplicated at the origin) — enable that
-collection's checkbox, select the object inside it, then Tab as normal.
-Editing it updates every placement at once, matching how SketchUp's own
-components behave.
+- Per-face tag colours inside one mesh, and SketchUp's *Color by Tag* style
+  setting, aren't applied yet.
+- GIF textures are left out (see [Materials](#materials)).
+- Files from SketchUp 3, and one SketchUp 5 file seen in the wild, aren't
+  read yet; see OpenSKP's
+  [version notes](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support).
+- Speed on very large production files hasn't been measured yet.
 
-**Exporting imported geometry back out:** select the placed Empties in the
-viewport/Outliner (or select nothing to export all visible placements and
-meshes) — each unique definition under `<filename> (source geometry)` exports
-once as a SketchUp component definition and each placement Empty exports as a
-component instance on its tag Collection (#28).
+## Compatibility
 
-## Why standalone
+- **Blender** 4.2.4 or later. Every change is tested on Blender 4.2.4,
+  4.5.16 and 5.3.0. Blender 4.2.0 to 4.2.3 pick the wrong bundled library
+  builds for their Python version, so they aren't supported.
+- **Platforms:** Windows x64, macOS (Intel and Apple Silicon), Linux x86-64.
+  Linux on ARM isn't supported, because the bundled libraries have no ARM
+  builds.
+- **Interface language:** any. Before 0.5.0, importing with Blender's
+  interface in a language other than English could fail
+  ([#47](https://github.com/iamahsanmehmood/blender-openskp/issues/47)).
+- **OpenSKP:** the add-on bundles OpenSKP 1.7.0.
 
-Raised directly in [IfcOpenShell/IfcOpenShell#9481](https://github.com/IfcOpenShell/IfcOpenShell/issues/9481)
-by an IfcOpenShell maintainer: rather than build N one-off integrations
-into every BIM add-on's own codebase, provide import/export as a vanilla
-Blender extension and let any workflow — Bonsai included — consume it
-through the standard File → Import/Export menus. Same reasoning behind
-the [FreeCAD addon](https://github.com/iamahsanmehmood/freecad-openskp)
-staying standalone too.
+## Troubleshooting
 
-## Installation
+**The import fails with "OpenSKP import failed: …".** Please
+[open a bug report](https://github.com/iamahsanmehmood/blender-openskp/issues/new?template=bug_report.md)
+with your Blender version, the add-on version (**Edit → Preferences → Add-ons**),
+and the `.skp` file if you can share it. The full error helps most. To get
+it, run the import from Blender's Python console:
 
-**Easiest:** it's on the official [Blender Extensions Platform](https://extensions.blender.org/add-ons/openskp-import-export/). In Blender, open **Edit → Preferences → Get Extensions**, search for **OpenSKP**, and click **Install**.
+```python
+bpy.ops.import_scene.openskp(filepath=r"C:\path\to\model.skp")
+```
 
-Or install manually, either way:
+**Warnings during import.** The status bar shows the first one; all of them
+are printed in the system console (on Windows **Window → Toggle System
+Console**; on macOS and Linux, start Blender from a terminal).
 
-- **Latest release**: download the zip from the [latest release](https://github.com/iamahsanmehmood/blender-openskp/releases/latest).
-- **Latest `main`, no release needed**: click the green **Code** button on this page → **Download ZIP** (no git required) — installs the same way, always up to date, useful when a fix has landed but hasn't made it into a packaged release yet. Verified directly: this repo's own zip download installs and runs correctly, no extraction or rebuilding needed.
+**A component won't go into Edit Mode.** It's a collection instance; see
+[Components, and where to edit them](#components-and-where-to-edit-them).
 
-Then, in Blender: **Edit → Preferences → Get Extensions → (dropdown, top right) → Install from Disk**, and select whichever zip you downloaded. Finally, **File → Import** or **File → Export → SketchUp (.skp)**.
+## How it's tested
 
-That's it — no separate dependency step. `mapbox_earcut`, `shapely`, and
-`defusedxml` (not bundled with Blender itself) ship as
-[Python wheels](https://docs.blender.org/manual/en/latest/advanced/extensions/python_wheels.html)
-inside the extension package for Windows/macOS (Intel + Apple Silicon)/Linux
-x86_64, so Blender installs them automatically, offline, when you install
-the extension — verified directly: a fresh install with no manual `pip`
-step imports and runs correctly.
+Every pull request runs the test suite in headless Blender 4.2.4, 4.5.16 and
+5.3.0, after installing the add-on from its built zip the way a user would.
+The tests import real `.skp` files and compare the result with what OpenSKP
+reads independently from the same file: mesh and placement counts, each
+polygon's material, texture image sizes, tags and their visibility, scene
+cameras, and text and dimension positions. Several test files were saved with
+SketchUp's own C library, so the expected values come from SketchUp itself.
+Exports are read back with OpenSKP and checked for vertex positions, tags,
+material colours and opacity, and component structure. The tests also import
+with Blender's interface in Portuguese.
 
-## Verification status, stated plainly
+To run them yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#running-tests).
 
-Tested end-to-end against real `.skp` fixtures via Blender's headless
-mode, both directly (`import_skp.import_skp()`) and through the actual
-registered operator (`bpy.ops.import_scene.openskp(...)`):
+## Related projects
 
-| Fixture | Unique meshes | Placements | Triangles | Result |
-|---|---|---|---|---|
-| `SU_File.skp` | 1 | 1 | 104 | matches expected exactly |
-| `capilla_quiroz_v17.skp` | 3 | 4 | 871 | matches expected exactly |
+- [OpenSKP](https://github.com/iamahsanmehmood/openskp): the `.skp` reader
+  and writer underneath, for Python, TypeScript, C++, .NET, Dart and Rust.
+- [FreeCAD add-on](https://github.com/iamahsanmehmood/freecad-openskp):
+  SketchUp import and export for FreeCAD.
+- [Web viewer](https://iamahsanmehmood.github.io/openskp/): open a `.skp` in
+  your browser.
+- [openskp.com](https://openskp.com)
 
-Materials are cross-validated the same way: each fixture's resulting
-Blender materials and per-polygon `material_index` assignment are checked
-against an independently-reparsed `InstancedScene.gltf_materials` (not
-just "some material got created") — `capilla_quiroz_v17.skp` alone
-produces 13 distinct materials, including two translucent ones (alpha
-0.5/0.7), correctly assigned per-face rather than defaulting to one color
-for the whole object.
-
-Textured materials are cross-validated the same way, against a real (not
-synthetic) case: `capilla_quiroz_v17.skp` carries 3 real textures from a
-SketchUp material library (concrete, roofing tile, translucent glass),
-each checked for correct pixel dimensions (decoded independently from
-the source file's own raw image bytes) and correct deduplication - the
-translucent-glass texture used on both windows and the door loads as one
-shared Blender Image, not two copies.
-
-Layers: both committed fixtures only use SketchUp's default "Layer0", so
-the automated test only pins the mechanics (a "Layer0" Collection exists,
-holds every placement, isn't hidden) - real multi-layer/hidden-layer
-grouping was verified separately against the same structural-framing
-production file mentioned above (13 layers, 2 hidden, matching the source
-file's own Tags panel state exactly).
-
-Export was round-tripped through OpenSKP's own independent reader (not
-this addon) — a 2m cube at a known world position exported and re-parsed
-with every vertex landing exactly on the expected inch-space bounding box.
-
-Layer export was checked the same way: three cubes (one left in the
-default Collection, one each in Collections named "Studs" and "Plates")
-exported and re-parsed, confirming exactly 3 distinct `Face.layer`
-groups of 6 faces each - real per-face assignment, not just "a layer
-record got written somewhere."
-
-Material export the same way again: an opaque red cube, a 50%-alpha
-translucent blue cube, and a plain unpainted cube, exported and
-re-parsed independently - the resulting `Material.color`/`transparency`
-values match exactly, and faces split into 3 distinct `Face.material_id`
-groups of 6 each (the unpainted cube's own faces correctly carrying no
-`material_id` at all, not a stray default).
-
-The wheel-bundled dependencies were verified the same way: the addon was
-fully uninstalled, its dependencies removed from Blender's own embedded
-interpreter, then reinstalled from a freshly-built `.zip` and imported
-against a real fixture with zero manual setup — not just "the manifest
-looks right."
-
-Annotations (`Import Annotations`) are verified against `annotations_2017.skp`
-and `annotations_2021.skp` (saved with SketchUp's own C library in 2017 and
-2021 formats: a leader text, a screen text skipped with no 3D position, and
-two linear dimensions, one inside a placed component on its own tag), checking
-text strings, world-space positions, dimension planes, segment lengths and
-measured values, per-tag `Annotations` Collections, component-Empty parenting,
-and error isolation.
-
-**Not yet measured:** performance on a large, real production file (the
-FreeCAD addon's README has real numbers for a 358K-face file; this one
-doesn't yet — collection-instancing should scale differently than
-FreeCAD's B-rep approach, better on heavy component reuse, but that's a
-claim to verify, not assert).
+This is a standalone add-on, not part of any one BIM add-on, so any Blender
+workflow (Bonsai included) can use it through the normal **File → Import** and
+**File → Export** menus. That approach was suggested by an IfcOpenShell
+maintainer in
+[IfcOpenShell/IfcOpenShell#9481](https://github.com/IfcOpenShell/IfcOpenShell/issues/9481).
 
 ## Contributing
 
-Bug reports, feature requests, and PRs are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, running the tests, and
-the PR process. This project follows the
+Bug reports, ideas and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for setting up, running the tests and
+opening a pull request, and the
+[good first issues](https://github.com/iamahsanmehmood/blender-openskp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+for a place to start. This project follows the
 [Contributor Covenant](CODE_OF_CONDUCT.md).
 
 ## License
 
-GPL-3.0-or-later — see [LICENSE](LICENSE). (The bundled OpenSKP wheel
-under `wheels/` stays MIT-licensed; see
-[its own repository](https://github.com/iamahsanmehmood/openskp) for
-that license text.)
+GPL-3.0-or-later; see [LICENSE](LICENSE). The Blender Extensions Platform
+requires this license for every add-on. The bundled OpenSKP library in
+`wheels/` stays MIT-licensed; see
+[its repository](https://github.com/iamahsanmehmood/openskp) for its license.
