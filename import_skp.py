@@ -669,14 +669,19 @@ def _triangle_key(verts, tri):
     return frozenset(corners), ordered[1] < ordered[2]
 
 
-def _find_twin_triangles(verts, tris):
+def _find_twin_triangles(verts, tris, back_triangles=frozenset()):
     """{triangle index: its twin's index} for every pair of triangles that
-    are the same face with opposite winding and different materials. The
-    materials must differ: a face painted the same on both sides is already
-    one double-sided copy, and two same-paint triangles stacked in one place
-    are two faces of the model, not two sides of one."""
-    if len({tri[3] for tri in tris}) < 2:
-        return {}  # twins need two different materials: nothing to search for
+    are the same face with opposite winding: its two sides.
+
+    The two sides normally have different materials. A face painted the same
+    on both sides is one double-sided copy, and two same-paint triangles
+    stacked in one place are two faces of the model, not two sides of one.
+    The exception is one textured material placed differently on each side:
+    openskp 1.8.0 gives such a face as two copies with the same material, and
+    marks the back one in ``LocalPrimitive.back_triangles``. Those are paired
+    when exactly one of the two is marked."""
+    if len({tri[3] for tri in tris}) < 2 and not back_triangles:
+        return {}  # nothing can be a pair
     earlier = {}  # shape -> [(triangle index, winding)] not yet paired
     twin_of = {}
     for t, tri in enumerate(tris):
@@ -686,7 +691,9 @@ def _find_twin_triangles(verts, tris):
         shape, winding = key
         candidates = earlier.setdefault(shape, [])
         for position, (other, other_winding) in enumerate(candidates):
-            if other_winding != winding and tris[other][3] != tri[3]:
+            if other_winding != winding and (
+                tris[other][3] != tri[3] or (other in back_triangles) != (t in back_triangles)
+            ):
                 twin_of[other] = t
                 twin_of[t] = other
                 del candidates[position]
@@ -800,7 +807,7 @@ def _build_mesh_datablock(
             tris.append((base + idx[i * 3], base + idx[i * 3 + 1], base + idx[i * 3 + 2], prim.material_index))
 
     has_uvs = len(vert_uvs) == len(verts) and bool(vert_uvs)
-    twin_of = _find_twin_triangles(verts, tris)
+    twin_of = _find_twin_triangles(verts, tris, back_triangles)
     base_of_pair = _choose_front_triangles(verts, tris, twin_of, back_triangles)  # pair's kept triangle -> dropped twin
 
     slot_by_key = {}
@@ -1637,10 +1644,60 @@ def _vff_raw_5bcc_by_owner(filepath, skp_parsed):
     return by_owner
 
 
+def _text_leader(t):
+    """The leader of a text as SketchUp stores it: a vector, not a position.
+    ``TextEntity.leader`` (openskp 1.8.0) and the older ``label_point`` hold
+    the same value."""
+    leader = getattr(t, "leader", None)
+    return leader if leader is not None else getattr(t, "label_point", None)
+
+
 def _is_unpositioned_text(t) -> bool:
     if getattr(t, "leader_type", None) == 0:
         return True
-    return getattr(t, "point", None) is None and getattr(t, "label_point", None) is None
+    return getattr(t, "point", None) is None and _text_leader(t) is None
+
+
+def _saved_view_axes(model):
+    """``(right, up)`` unit vectors of the view the model was saved with, in
+    SketchUp space, or ``None`` when the file has no usable camera. A
+    view-based text leader is stored in this frame."""
+    cam = getattr(model, "camera", None)
+    if cam is None:
+        return None
+    try:
+        sight = mathutils.Vector(cam.target) - mathutils.Vector(cam.eye)
+        right = sight.cross(mathutils.Vector(cam.up))
+        if sight.length <= 1e-9 or right.length <= 1e-9:
+            return None
+        sight.normalize()
+        right.normalize()
+        return right, right.cross(sight)
+    except (TypeError, ValueError):
+        return None
+
+
+def _text_label_position_in(txt, world_m13, view_axes):
+    """Where a text label sits, in inches in SketchUp world space.
+
+    SketchUp stores the anchor ``point`` in the space of the group or
+    component that owns the text, and the leader as a vector from it: in that
+    same space for a pushpin leader (``leader_type`` 2), and in the saved
+    view's frame (x to the right, y up on screen) for a view-based one
+    (``leader_type`` 1). Without a saved view a view-based label is put on
+    its anchor."""
+    leader = _text_leader(txt)
+    if txt.point is None:
+        return mathutils.Vector(_transform_inch_point(leader, world_m13))
+    anchor = mathutils.Vector(_transform_inch_point(txt.point, world_m13))
+    if leader is None:
+        return anchor
+    if getattr(txt, "leader_type", 2) == 1:
+        if view_axes is None:
+            return anchor
+        right, up = view_axes
+        return anchor + right * float(leader[0]) + up * float(leader[1])
+    return anchor + _transform_inch_vec(leader, world_m13)
 
 
 def _is_vff_axis_misaligned(a, b, axis_val: int, p_norm, p_x) -> bool:
@@ -1887,7 +1944,7 @@ def _record_annotation_failure(stats, exc):
 
 
 def _create_blender_text_annotation(
-    txt, world_m13, get_annot_coll, keep_hierarchy, parent_rep, stats, force_hidden=False
+    txt, world_m13, get_annot_coll, keep_hierarchy, parent_rep, stats, force_hidden=False, view_axes=None
 ):
     if _is_unpositioned_text(txt):
         stats["texts_skipped_no_position"] = stats.get("texts_skipped_no_position", 0) + 1
@@ -1895,11 +1952,13 @@ def _create_blender_text_annotation(
     font_data = None
     text_obj = None
     try:
-        pos_in = txt.label_point if txt.label_point is not None else txt.point
-        anchor_in = txt.point if txt.point is not None else pos_in
-        pos_m = mathutils.Vector(tuple(c * _INCH_TO_M for c in _transform_inch_point(pos_in, world_m13)))
-        anchor_m = tuple(c * _INCH_TO_M for c in _transform_inch_point(anchor_in, world_m13))
-        kind = "leader_text" if (txt.point is not None and txt.label_point is not None) else "point_text"
+        leader = _text_leader(txt)
+        pos_m = _text_label_position_in(txt, world_m13, view_axes) * _INCH_TO_M
+        if txt.point is not None:
+            anchor_m = tuple(c * _INCH_TO_M for c in _transform_inch_point(txt.point, world_m13))
+        else:
+            anchor_m = tuple(pos_m)
+        kind = "leader_text" if (txt.point is not None and leader is not None) else "point_text"
 
         first_line = ((txt.text or "").splitlines() or [txt.text or ""])[0].strip()[:60] or "Text"
         font_data = bpy.data.curves.new(first_line, type="FONT")
@@ -2055,6 +2114,7 @@ def _import_model_annotations(
     )
     annotations_collection_cache = {}
     subtree_has_annots_cache = {}
+    view_axes = _saved_view_axes(model)
 
     def subtree_has_annots(defn, visiting_check=frozenset()):
         did = id(defn)
@@ -2093,7 +2153,14 @@ def _import_model_annotations(
                 continue
             t_layer = getattr(txt, "layer", "") or layer_name or "Layer0"
             _create_blender_text_annotation(
-                txt, world_m13, coll_getter(t_layer), parent_annotations, parent_rep, stats, force_hidden=force_hidden
+                txt,
+                world_m13,
+                coll_getter(t_layer),
+                parent_annotations,
+                parent_rep,
+                stats,
+                force_hidden=force_hidden,
+                view_axes=view_axes,
             )
         for dim in dims:
             if built_total() >= _MAX_IMPORTED_ANNOTATIONS:
@@ -2155,11 +2222,20 @@ def _import_model_annotations(
 _BUNDLED_LIBRARIES = ("mapbox_earcut", "shapely")
 
 
+# openskp 1.8.0 tints a colorized texture's image itself when Pillow can be
+# imported, and otherwise logs this note and hands over the plain image with
+# ``extras.sketchup.colorized`` still set. Blender's Python has no Pillow, and
+# the add-on tints such a material in its shader (_add_colorize_tint), so the
+# advice to install Pillow is wrong here.
+_HANDLED_LIBRARY_WARNINGS = ("Pillow is not installed; colorized textures",)
+
+
 class _CapturedWarnings(logging.Handler):
     """Collects the warnings the openskp library logs while it builds a scene
     (a texture format a scene cannot carry, a missing optional dependency, ...),
     so the import can show them to the user instead of leaving them in a log
-    nobody reads. Each distinct message is kept once, in the order it came."""
+    nobody reads. Each distinct message is kept once, in the order it came.
+    Notes about something the add-on does itself are left out."""
 
     def __init__(self):
         super().__init__(level=logging.WARNING)
@@ -2167,6 +2243,8 @@ class _CapturedWarnings(logging.Handler):
 
     def emit(self, record):
         message = record.getMessage()
+        if message.startswith(_HANDLED_LIBRARY_WARNINGS):
+            return
         if message not in self.messages:
             self.messages.append(message)
 

@@ -232,7 +232,7 @@ hole, not as one face with a hole.
 - **Interface language:** any. Before 0.5.0, importing with Blender's
   interface in a language other than English could fail
   ([#47](https://github.com/iamahsanmehmood/blender-openskp/issues/47)).
-- **OpenSKP:** the add-on bundles OpenSKP 1.7.0.
+- **OpenSKP:** the add-on bundles OpenSKP 1.8.0.
 
 ## Troubleshooting
 

@@ -60,6 +60,14 @@ EXPECTED = {
     # Framing, 1 leader text, 1 screen text, and 2 linear dimensions (2017 & 2021).
     "annotations_2017.skp": (2, 2, 4, 0, 0, 0, 2, 0, 0),
     "annotations_2021.skp": (2, 2, 4, 0, 0, 0, 2, 0, 0),
+    # OpenSKP's own ground-truth files, made with SketchUp and its library:
+    # texts with pushpin and view-based leaders, loose and attached to a vertex.
+    "text_labels_2018.skp": (1, 1, 2, 1, 1, 1, 1, 0, 0),
+    # Hidden faces and placements, and one texture placed differently on the
+    # two sides of a face.
+    "sdk_scene_hidden_back_uv_2021.skp": (6, 8, 20, 0, 0, 0, 1, 0, 1),
+    # One image shared by a plain material and three recoloured copies of it.
+    "sdk_colorized_textures_2021.skp": (3, 3, 20, 0, 0, 0, 1, 0, 1),
 }
 
 
@@ -161,6 +169,30 @@ def check_source_geometry_is_discoverable_but_excluded(fixture_name):
     print(f"{fixture_name}: {len(all_source_objects)} source objects discoverable and excluded - OK")
 
 
+def _mesh_objects_of_resources(scene, new_objects):
+    """[(mesh resource, its name, the Blender object made from it or None)].
+
+    An object is found by its base name (Blender adds ".001" to a name that
+    is taken). One definition gives several mesh resources when its placements
+    inherit different paints (a component placed once per colour): they share
+    the definition's name, and both openskp and the import make them in the
+    order they are first placed, so the n-th resource of a name is the n-th
+    object of that name."""
+    by_base_name = {}
+    for o in sorted(new_objects, key=lambda o: o.name):
+        if o.type == "MESH" and o.data is not None:
+            by_base_name.setdefault(re.sub(r"\.\d{3}$", "", o.name), []).append(o)
+    used_of_name = {}
+    out = []
+    for resource in scene.mesh_resources:
+        name = resource.definition_name or resource.id
+        nth = used_of_name.get(name, 0)
+        used_of_name[name] = nth + 1
+        same_name = by_base_name.get(name, [])
+        out.append((resource, name, same_name[nth] if nth < len(same_name) else None))
+    return out
+
+
 def check_materials_match_gltf_materials(fixture_name, new_objects):
     """Cross-validates the Blender materials/per-polygon assignment
     against openskp's own (already-tested) InstancedScene.gltf_materials
@@ -200,14 +232,8 @@ def check_materials_match_gltf_materials(fixture_name, new_objects):
     # mesh object in this lookup (confirmed directly: without the type
     # filter this failed with "'NoneType' object has no attribute
     # 'materials'", i.e. it had matched an Empty instead).
-    new_objects_by_base_name = {
-        re.sub(r"\.\d{3}$", "", o.name): o for o in new_objects if o.type == "MESH" and o.data is not None
-    }
-
     checked_any = False
-    for resource in scene.mesh_resources:
-        obj_name = resource.definition_name or resource.id
-        obj = new_objects_by_base_name.get(obj_name)
+    for resource, obj_name, obj in _mesh_objects_of_resources(scene, new_objects):
         assert obj is not None, (
             f"{fixture_name}: no newly-created Blender object named {obj_name!r} "
             f"(created this import: {sorted(o.name for o in new_objects)})"
@@ -246,32 +272,38 @@ def _rounded(point):
 
 
 def _source_triangles(resource):
-    """[(rounded position set, winding, material index)] for a resource's
-    triangles, in primitive order. Winding is the parity of the corner
-    order against sorted order: rotating the corners keeps it, reversing
-    them flips it. Written independently of import_skp's own twin search
-    (which compares positions after rotating to the smallest corner)."""
+    """[(rounded position set, winding, material index, has an area, is a
+    back side)] for a resource's triangles, in primitive order. Winding is
+    the parity of the corner order against sorted order: rotating the corners
+    keeps it, reversing them flips it. Written independently of import_skp's
+    own twin search (which compares positions after rotating to the smallest
+    corner)."""
     out = []
     for prim in resource.primitives:
         pos, idx = prim.positions, prim.indices
+        backs = set(getattr(prim, "back_triangles", None) or ())
         for i in range(0, len(idx), 3):
             corners = [_rounded(pos[3 * k:3 * k + 3]) for k in idx[i:i + 3]]
             winding = sum(corners[a] > corners[b] for a in range(3) for b in range(a + 1, 3)) % 2
-            out.append((frozenset(corners), winding, prim.material_index, len(set(corners)) == 3))
+            out.append((frozenset(corners), winding, prim.material_index, len(set(corners)) == 3, i // 3 in backs))
     return out
 
 
 def _twin_pairs(source):
     """[(front, back) source indices]: the same face seen from its two
-    sides (same corners, opposite winding) painted with different materials."""
+    sides (same corners, opposite winding), painted with different materials
+    or with one material that openskp gives once per side (the texture is
+    placed differently on the back, which is then marked as a back side)."""
     first_of = {}
     pairs = []
     paired = set()
-    for t, (shape, winding, material, proper) in enumerate(source):
+    for t, (shape, winding, material, proper, is_back) in enumerate(source):
         if not proper:
             continue
         for other in first_of.get(shape, []):
-            if other not in paired and source[other][1] != winding and source[other][2] != material:
+            if other not in paired and source[other][1] != winding and (
+                source[other][2] != material or source[other][4] != is_back
+            ):
                 pairs.append((other, t))
                 paired.update((other, t))
                 break
@@ -296,12 +328,16 @@ def check_front_back_pairs(fixture_name, scene, resource, obj):
     )
 
     by_shape = {}
-    for t, (shape, winding, material, proper) in enumerate(source):
+    for t, (shape, winding, material, proper, _) in enumerate(source):
         by_shape.setdefault(shape, []).append((winding, material, t))
-    paired_materials = {}  # shape -> {winding: material} for the pairs
+    # shape -> [{winding: material}] for the pairs. Two faces of a model can lie
+    # in one place, so a shape can have more than one pair.
+    paired_materials = {}
     for front, back in pairs:
         shape = source[front][0]
-        paired_materials[shape] = {source[front][1]: source[front][2], source[back][1]: source[back][2]}
+        paired_materials.setdefault(shape, []).append(
+            {source[front][1]: source[front][2], source[back][1]: source[back][2]}
+        )
 
     seen = {}  # shape -> (winding, material) of the lone polygons, for the leftover check
     paired_polygons = 0
@@ -315,12 +351,15 @@ def check_front_back_pairs(fixture_name, scene, resource, obj):
         if back_index is not None:
             paired_polygons += 1
             assert shape in paired_materials, f"{label}: a front/back material on a face that has no twin"
-            sides = paired_materials[shape]
-            assert {front_index, back_index} == set(sides.values()), (
-                f"{label}: paired face has materials {front_index}/{back_index}, source has {sorted(sides.values())}"
+            candidates = [
+                sides for sides in paired_materials[shape] if {front_index, back_index} == set(sides.values())
+            ]
+            assert candidates, (
+                f"{label}: paired face has materials {front_index}/{back_index}, "
+                f"source has {[sorted(sides.values()) for sides in paired_materials[shape]]}"
             )
-            assert sides[winding] == front_index, (
-                f"{label}: the polygon's front paint {front_index} is not the copy wound like it ({sides[winding]})"
+            assert any(sides[winding] == front_index for sides in candidates), (
+                f"{label}: the polygon's front paint {front_index} is not the copy wound like it"
             )
         else:
             # A shape can also keep a lone copy (a same-paint duplicate stacked on a pair).
@@ -461,15 +500,9 @@ def check_textures(fixture_name, new_objects):
                 i += 2 + seg_len
         return None
 
-    new_objects_by_base_name = {
-        re.sub(r"\.\d{3}$", "", o.name): o for o in new_objects if o.type == "MESH" and o.data is not None
-    }
-
     image_by_texture_index = {}
     checked_any = False
-    for resource in scene.mesh_resources:
-        obj_name = resource.definition_name or resource.id
-        obj = new_objects_by_base_name.get(obj_name)
+    for resource, obj_name, obj in _mesh_objects_of_resources(scene, new_objects):
         assert obj is not None, f"{fixture_name}: no newly-created Blender object named {obj_name!r}"
 
         def is_textured(index):
@@ -1376,7 +1409,8 @@ def _scan_fixture_no_private_paths(path):
 def check_annotations_import():
     """Verifies SDK-written annotations_2017.skp and annotations_2021.skp (#27):
     - Raw + ZIP-entry path/email scan on annotations_2017.skp & annotations_2021.skp,
-    - Positioned leader text ('Apex label' at (24, 14, 10)" anchored to (18, 6, 0)"),
+    - Positioned leader text ('Apex label': anchor (18, 6, 0)" plus its stored
+      leader vector (24, 14, 10)", so the label is at (42, 20, 10)"),
     - Positionless screen text ('Title block note', including openskp#623
       leader_type == 0 / screen_position with (0,0,0) points) skipped & counted,
     - Offset rule: zero offset with openskp 1.6.0 (drawn along a-b), explicit
@@ -1430,7 +1464,8 @@ def check_annotations_import():
     apex = l0_texts["Apex label"]
     assert apex["sketchup_annotation"] == "leader_text"
     assert apex.parent is None
-    want_apex_pos = mathutils.Vector((24.0 * 0.0254, 14.0 * 0.0254, 10.0 * 0.0254))
+    # SketchUp stores the leader as a vector from the anchor, not as a position.
+    want_apex_pos = mathutils.Vector(((18.0 + 24.0) * 0.0254, (6.0 + 14.0) * 0.0254, (0.0 + 10.0) * 0.0254))
     assert (apex.matrix_world.translation - want_apex_pos).length < 1e-5, (
         tuple(apex.matrix_world.translation), tuple(want_apex_pos)
     )
@@ -1724,6 +1759,9 @@ def _reset_empty_scene():
 
 
 BASELINE_COMMIT = "28248002293a15eee0529ecdc7b88ad9c20c0691"
+# Fixtures the baseline imports differently on purpose, because of a fix made
+# after it: flat faces painted on one side keep SketchUp's front side (#42).
+NOT_LIKE_BASELINE = {"sdk_colorized_textures_2021.skp"}
 
 
 def check_linked_duplicates_off_matches_main():
@@ -1751,7 +1789,7 @@ def check_linked_duplicates_off_matches_main():
         fixture_paths = [
             os.path.join(FIXTURES_DIR, f)
             for f in sorted(os.listdir(FIXTURES_DIR))
-            if f.endswith(".skp")
+            if f.endswith(".skp") and f not in NOT_LIKE_BASELINE
         ]
         ld_fixture = os.path.join(FIXTURES_DIR, "linked_duplicates", "inherited_paint_2021.skp")
         assert os.path.isfile(ld_fixture), ld_fixture
@@ -1779,10 +1817,25 @@ def check_linked_duplicates_off_matches_main():
                 for p in r.primitives
                 if getattr(p, "unpainted_back", False)
             )
+            # Faces with one textured material on both sides, placed differently: openskp
+            # 1.8.0 gives two copies with that one material. The baseline keeps both as
+            # polygons, the import now joins them into one with a "Front | Back" material
+            # (check_one_texture_placed_differently_on_each_side). {mesh name: such faces}
+            joined_sides = {}
+            nth_of_name = {}
+            for r in sc_ref.mesh_resources:
+                r_name = r.definition_name or r.id
+                nth = nth_of_name.get(r_name, 0)
+                nth_of_name[r_name] = nth + 1
+                r_source = _source_triangles(r)
+                same_paint = sum(r_source[a][2] == r_source[b][2] for a, b in _twin_pairs(r_source))
+                if same_paint:
+                    joined_sides[r_name if nth == 0 else f"{r_name}.{nth:03d}"] = same_paint
             # Exact (2824800 (verts, edges), current (verts, edges)) for the 6 datablocks
-            # where #16 fixes stacked coplanar polygon vertex sets or welds loose-edge curves:
+            # where #16 fixes stacked coplanar polygon vertex sets or welds loose-edge curves
+            # (ROOT_MODEL of capilla_quiroz_v17.skp also has one joined face, see above):
             expected_ve_deltas = {
-                ("capilla_quiroz_v17.skp", "ROOT_MODEL"): ((247, 730), (261, 746)),
+                ("capilla_quiroz_v17.skp", "ROOT_MODEL"): ((247, 730), (258, 743)),
                 ("capilla_quiroz_v17.skp", "ROOT_MODEL (lines)"): ((10, 5), (9, 5)),
                 ("capilla_quiroz_v17.skp", "puerta (lines)"): ((30, 15), (16, 15)),
                 ("gondola_v20.skp", "(3D)shelf2B (lines)"): ((8176, 4088), (3931, 4088)),
@@ -1809,6 +1862,11 @@ def check_linked_duplicates_off_matches_main():
                     if k not in ("vff_component_dimensions_skipped", "vff_texts_skipped")
                 }
                 expected_st["triangles"] -= unpainted_back_tris
+                # The baseline passes on the library's advice to install Pillow for
+                # recoloured textures; the import tints them itself and says nothing.
+                expected_st["warnings"] = [
+                    w for w in expected_st["warnings"] if not w.startswith(import_skp._HANDLED_LIBRARY_WARNINGS)
+                ]
                 assert st_curr == expected_st, f"{fname} (kh={kh}): stats {st_curr} != baseline {expected_st}"
 
                 expected_meshes = []
@@ -1820,9 +1878,37 @@ def check_linked_duplicates_off_matches_main():
                         expected_meshes.append((m_tup[0], new_ve[0], new_ve[1], *m_tup[3:]))
                     else:
                         expected_meshes.append(m_tup)
-                assert snap_curr == (colls_main, objs_main, expected_meshes), (
-                    f"{fname} (kh={kh}): scene differs from {BASELINE_COMMIT[:12]}"
+                def brief(kind, item):
+                    # A mesh's material list can be long: show the sizes and what is not in both.
+                    return (*item[:4], item[5]) if kind == "mesh" else item
+
+                differences = [
+                    (kind, brief(kind, want), brief(kind, got))
+                    + ((sorted(set(map(str, want[4])) ^ set(map(str, got[4]))),) if kind == "mesh" else ())
+                    for kind, wants, gots in zip(
+                        ("collection", "object", "mesh"), (colls_main, objs_main, expected_meshes), snap_curr
+                    )
+                    for want, got in zip(wants, gots)
+                    if want != got
+                ]
+                problem = (
+                    f"{fname} (kh={kh}): scene differs from {BASELINE_COMMIT[:12]}: "
+                    f"(what, baseline, now) {differences[:3]}"
                 )
+                assert snap_curr[:2] == (colls_main, objs_main), problem
+                assert len(snap_curr[2]) == len(expected_meshes), problem
+                for want, got in zip(expected_meshes, snap_curr[2]):
+                    joined = joined_sides.get(want[0], 0)
+                    if not joined:
+                        assert got == want, problem
+                        continue
+                    # One polygon fewer per joined face; its materials and UV layers are
+                    # checked where the import of such faces is tested.
+                    assert (got[0], got[3], got[6]) == (want[0], want[3] - joined, want[6]), problem
+                    if (fname, want[0]) in expected_ve_deltas:
+                        assert got[1:3] == want[1:3], problem
+                    else:
+                        assert got[1] <= want[1] and got[2] <= want[2], problem
                 comparisons += 1
 
         assert comparisons == len(fixture_paths) * 2 and comparisons > 0, comparisons
@@ -2600,6 +2686,163 @@ def check_localized_default_node_names():
     print(f"localized default node names (#47): removed {probe_names[0]!r} - OK")
 
 
+def check_text_labels_follow_their_leader():
+    """A text label sits at its anchor plus its leader, and SketchUp stores
+    the leader as a vector: in the owner's space for a pushpin leader, in the
+    saved view's frame (right and up on screen) for a view-based one.
+    text_labels_2018.skp was made in SketchUp; the positions are the ones
+    OpenSKP's own tests check against SketchUp."""
+    import mathutils
+
+    path = os.path.join(FIXTURES_DIR, "text_labels_2018.skp")
+    _scan_fixture_no_private_paths(path)
+    objs_before = set(bpy.data.objects)
+    stats = import_skp.import_skp(path, import_annotations=True)
+    bpy.context.view_layer.update()
+    assert stats["texts_imported"] == 4 and stats["texts_skipped_no_position"] == 0, stats
+    texts = {o.data.body: o for o in set(bpy.data.objects) - objs_before if o.type == "FONT"}
+    want = {  # label position and anchor, in inches
+        "Free pin": ((30.0, -25.0, 35.0), (40.0, -20.0, 5.0)),
+        "Attached pin": ((122.0, 58.3205, 39.7321), (110.0, 66.3205, 21.7321)),
+        "Free view": ((35.4023, 5.5902, 14.9105), (30.0, 0.0, 0.0)),
+        "Attached view": ((116.476, 74.3356, 48.9891), (110.0, 66.3205, 21.7321)),
+    }
+    assert set(texts) == set(want), set(texts)
+    for body, (label_in, anchor_in) in want.items():
+        obj = texts[body]
+        assert obj["sketchup_annotation"] == "leader_text", (body, obj["sketchup_annotation"])
+        got = obj.matrix_world.translation / 0.0254
+        assert (got - mathutils.Vector(label_in)).length < 2e-3, (body, tuple(got), label_in)
+        got_anchor = mathutils.Vector(tuple(obj["sketchup_anchor_m"])) / 0.0254
+        assert (got_anchor - mathutils.Vector(anchor_in)).length < 2e-3, (body, tuple(got_anchor), anchor_in)
+
+    # A view-based leader in a file with no saved view: the label goes on its anchor.
+    import openskp
+
+    view_text = openskp.model.TextEntity(text="v", point=(1.0, 2.0, 3.0), leader=(5.0, 6.0, 0.0), leader_type=1)
+    assert tuple(import_skp._text_label_position_in(view_text, None, None)) == (1.0, 2.0, 3.0)
+    assert import_skp._saved_view_axes(openskp.model.SkpModel()) is None
+    # Older openskp gave the same stored vector as label_point only.
+    old_text = openskp.model.TextEntity(text="o", point=(1.0, 2.0, 3.0), label_point=(5.0, 6.0, 7.0))
+    assert tuple(import_skp._text_label_position_in(old_text, None, None)) == (6.0, 8.0, 10.0)
+    print("text labels: pushpin and view-based leaders match SketchUp - OK")
+
+
+def check_one_texture_placed_differently_on_each_side():
+    """openskp 1.8.0 gives a face that has the same textured material on both
+    sides, placed differently, as two copies with one material (the back one
+    listed in back_triangles). They become one polygon whose back side reads
+    UVMap_back, not two polygons lying in each other. Faces hidden in SketchUp
+    are not in the mesh at all."""
+    path = os.path.join(FIXTURES_DIR, "sdk_scene_hidden_back_uv_2021.skp")
+    _scan_fixture_no_private_paths(path)
+    import openskp
+
+    scene = openskp.SkpFile.open(path).build_instanced_scene()
+    resource = next(r for r in scene.mesh_resources if r.definition_name == "InheritedBackDef")
+    (prim,) = resource.primitives
+    assert len(prim.indices) // 3 == 4 and sorted(prim.back_triangles) == [2, 3], (
+        "the fixture no longer has a front and a back copy with one material"
+    )
+
+    objs_before = set(bpy.data.objects)
+    import_skp.import_skp(path)
+    new_objects = set(bpy.data.objects) - objs_before
+    mesh = next(o.data for o in new_objects if o.type == "MESH" and _base_name(o.name) == "InheritedBackDef")
+    assert len(mesh.polygons) == 2, f"{len(mesh.polygons)} polygons: the two sides were not joined"
+    (mat,) = mesh.materials
+    assert mat["openskp_material_index"] == mat["openskp_back_material_index"] == prim.material_index
+    assert not mat.use_backface_culling
+    groups = [n for n in mat.node_tree.nodes if n.type == "GROUP"]
+    assert len(groups) == 2 and groups[0].node_tree is groups[1].node_tree, [g.name for g in groups]
+    (uv_node,) = [n for n in mat.node_tree.nodes if n.type == "UVMAP"]
+    assert uv_node.uv_map == "UVMap_back"
+    assert {layer.name for layer in mesh.uv_layers} == {"UVMap", "UVMap_back"}
+    front = [tuple(round(c, 4) for c in d.uv) for d in mesh.uv_layers["UVMap"].data]
+    back = [tuple(round(c, 4) for c in d.uv) for d in mesh.uv_layers["UVMap_back"].data]
+    assert set(front) != set(back), "the back side has the front side's texture placement"
+    source = {(round(prim.uvs[i], 4), round(prim.uvs[i + 1], 4)) for i in range(0, len(prim.uvs), 2)}
+    assert set(front) | set(back) == source, (sorted(set(front) | set(back)), sorted(source))
+
+    # Hidden faces: MixedFacesDef has one visible and one hidden face.
+    model = openskp.SkpFile.open(path).parse()
+    mixed = next(d for d in model.definitions.values() if d.name == "MixedFacesDef")
+    assert sorted(f.hidden for f in mixed.faces.values()) == [False, True], mixed.faces
+    mixed_mesh = next(o.data for o in new_objects if o.type == "MESH" and _base_name(o.name) == "MixedFacesDef")
+    assert len(mixed_mesh.polygons) == 2, len(mixed_mesh.polygons)
+    print("one texture placed differently on each side: one polygon with UVMap_back; hidden faces left out - OK")
+
+
+def check_recoloured_textures_need_no_pillow():
+    """openskp 1.8.0 tints a recoloured ("colorized") texture itself when
+    Pillow is there, and otherwise logs a note to install Pillow and leaves the
+    material marked. Either way the import must give a tinted material and
+    must not pass that note on: the add-on does the tinting in the shader."""
+    import importlib.util
+    import logging
+
+    path = os.path.join(FIXTURES_DIR, "sdk_colorized_textures_2021.skp")
+    _scan_fixture_no_private_paths(path)
+
+    seen = []
+
+    class Listen(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    listener = Listen(level=logging.WARNING)
+    library = logging.getLogger("openskp")
+    library.addHandler(listener)
+    objs_before = set(bpy.data.objects)
+    try:
+        stats = import_skp.import_skp(path)
+    finally:
+        library.removeHandler(listener)
+    assert stats["warnings"] == [], stats["warnings"]
+
+    has_pillow = importlib.util.find_spec("PIL") is not None
+    if not has_pillow:
+        # Guards the text the add-on filters on against a change in the library.
+        assert any(m.startswith(import_skp._HANDLED_LIBRARY_WARNINGS) for m in seen), seen
+
+    surfaces = {}
+    for obj in set(bpy.data.objects) - objs_before:
+        if obj.type != "MESH":
+            continue
+        for mat in obj.data.materials:
+            for node in mat.node_tree.nodes:
+                if node.type == "GROUP":
+                    surfaces[_base_name(node.node_tree.name)] = node.node_tree
+    assert {"Tile Plain", "Tile Shift", "Tile Tint", "Tile Shift Glass"} <= set(surfaces), sorted(surfaces)
+
+    def base_color_source(tree):
+        bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        return bsdf.inputs["Base Color"].links[0].from_node
+
+    assert base_color_source(surfaces["Tile Plain"]).type == "TEX_IMAGE"
+    for name in ("Tile Shift", "Tile Tint", "Tile Shift Glass"):
+        source = base_color_source(surfaces[name])
+        if has_pillow:  # the library handed over an image that is already tinted
+            assert source.type == "TEX_IMAGE", (name, source.type)
+            assert source.image is not base_color_source(surfaces["Tile Plain"]).image, name
+        else:
+            assert source.type == "MIX" and source.label == "SketchUp colorize", (name, source.type)
+    print(f"recoloured textures: tinted, no note about Pillow (Pillow in this Blender: {has_pillow}) - OK")
+
+
+def check_handled_library_notes_are_not_reported():
+    import logging
+
+    with import_skp._capture_library_warnings() as messages:
+        logging.getLogger("openskp.export.glb").warning(
+            "Pillow is not installed; colorized textures in scene stay untinted "
+            "with their material factor (install pillow to bake colorized textures)."
+        )
+        logging.getLogger("openskp.scene").warning("Texture of material %r is TIFF", "Wall")
+    assert messages == ["Texture of material 'Wall' is TIFF"], messages
+    print("library notes about what the add-on does itself: not reported - OK")
+
+
 def main():
     check_missing_bundled_library_is_a_clear_error()
     checked = 0
@@ -2617,7 +2860,11 @@ def main():
     check_concave_surfaces_keep_one_orientation()
     check_cameraless_page_is_skipped()
     check_annotations_import()
+    check_text_labels_follow_their_leader()
+    check_one_texture_placed_differently_on_each_side()
+    check_recoloured_textures_need_no_pillow()
     check_library_warnings_are_collected()
+    check_handled_library_notes_are_not_reported()
     check_import_reports_no_warnings_for_a_clean_file()
     check_partial_read_warning_is_reported()
     check_a_skipped_texture_is_reported_by_the_import()
