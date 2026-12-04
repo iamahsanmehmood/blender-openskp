@@ -565,7 +565,7 @@ def _m3_scale_bound(m3) -> float:
 
 def _compute_def_max_radius_in(faces, children, definitions) -> float:
     max_r = _faces_max_radius_in(faces)
-    for child_key, _iname, m3, tr, _lay in children:
+    for child_key, _iname, m3, tr, _lay, _hidden in children:
         child_r = definitions[child_key]["max_radius_in"]
         tr_len = math.sqrt(tr[0] * tr[0] + tr[1] * tr[1] + tr[2] * tr[2])
         bound = tr_len + _m3_scale_bound(m3) * child_r
@@ -683,8 +683,8 @@ def _children_approx_equal(
     if len(ch_a) != len(ch_b):
         return False
     ident3 = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-    for (dk_a, _in_a, m3_a, tr_a, lay_a), (dk_b, _in_b, m3_b, tr_b, lay_b) in zip(ch_a, ch_b):
-        if dk_a != dk_b or (lay_a or "") != (lay_b or ""):
+    for (dk_a, _in_a, m3_a, tr_a, lay_a, hid_a), (dk_b, _in_b, m3_b, tr_b, lay_b, hid_b) in zip(ch_a, ch_b):
+        if dk_a != dk_b or (lay_a or "") != (lay_b or "") or hid_a != hid_b:
             return False
         child_r = definitions[dk_a]["max_radius_in"] if dk_a in definitions else 1.0
         eff_rot_tol = min(rot_tol, pos_tol_in / max(1.0, child_r))
@@ -737,6 +737,28 @@ def _iter_collection_objects(coll):
             yield from walk(ch)
 
     yield from walk(coll)
+
+
+def _shown_collection_names(view_layer):
+    """Names of the collections the view layer shows: not excluded, and
+    neither they nor a parent collection hidden."""
+    names = set()
+
+    def walk(lc):
+        if lc.exclude or lc.hide_viewport or lc.collection.hide_viewport:
+            return
+        names.add(lc.collection.name)
+        for ch in lc.children:
+            walk(ch)
+
+    walk(view_layer.layer_collection)
+    return names
+
+
+def _is_sketchup_hidden(obj) -> bool:
+    """A placement imported hidden with SketchUp's Hide (``sketchup_hidden``)
+    and still hidden in Blender."""
+    return bool(obj.get("sketchup_hidden")) and (obj.hide_viewport or obj.hide_get())
 
 
 def _world_relative_fallback(ancestor_obj, desc_obj):
@@ -812,6 +834,16 @@ def export_skp(filepath, context):
     for c in bpy.data.collections:
         record_coll_tree(c)
 
+    shown_coll_names = _shown_collection_names(context.view_layer)
+
+    def in_shown_collection(o) -> bool:
+        # A placement hidden by SketchUp's Hide is still left out when a hidden
+        # tag collection hides it too.
+        return any(c in shown_coll_names for c in user_colls_by_ptr.get(o.as_pointer(), ()))
+
+    def is_exported_hidden(o) -> bool:
+        return _is_sketchup_hidden(o) and in_shown_collection(o)
+
     (
         imported_roots,
         source_collections,
@@ -849,7 +881,7 @@ def export_skp(filepath, context):
         raw_candidates = [
             o for o in context.scene.objects
             if (o.type == "MESH" or _is_collection_empty(o) or _is_group_empty(o))
-            and o.visible_get()
+            and (o.visible_get() or is_exported_hidden(o))
         ]
 
     # Expand hierarchy descendants under any included imported group Empty,
@@ -859,21 +891,26 @@ def export_skp(filepath, context):
     expanded = list(raw_candidates)
     seen_ptrs = {o.as_pointer() for o in expanded}
 
-    def is_child_included(ch) -> bool:
+    def is_child_included(ch, under_hidden=False) -> bool:
         if explicit_selection and ch.as_pointer() in selected_ptrs:
+            return True
+        # Inside a placement hidden by SketchUp's Hide, its content is hidden
+        # too and is exported as that placement's content.
+        if (under_hidden or _is_sketchup_hidden(ch)) and in_shown_collection(ch):
             return True
         return ch.visible_get() and not ch.hide_viewport
 
-    def add_group_descendants(parent_obj):
+    def add_group_descendants(parent_obj, under_hidden=False):
+        under_hidden = under_hidden or is_exported_hidden(parent_obj)
         for ch in children_of(parent_obj):
-            if is_child_included(ch) and (
+            if is_child_included(ch, under_hidden) and (
                 ch.type == "MESH" or _is_collection_empty(ch) or _is_group_empty(ch)
             ):
                 ptr = ch.as_pointer()
                 if ptr not in seen_ptrs:
                     seen_ptrs.add(ptr)
                     expanded.append(ch)
-            add_group_descendants(ch)
+            add_group_descendants(ch, under_hidden)
 
     for obj in list(raw_candidates):
         if _is_group_empty(obj):
@@ -996,7 +1033,7 @@ def export_skp(filepath, context):
 
     # Ordered bottom-up component definitions:
     # def_key -> {"base_name": str, "name": str, "faces": [(pts, spec, lname)],
-    #             "children": [(child_key, inst_name, m3, tr, layer_name)],
+    #             "children": [(child_key, inst_name, m3, tr, layer_name, hidden)],
     #             "max_radius_in": float}
     definitions = {}
     def_order = []
@@ -1245,6 +1282,7 @@ def export_skp(filepath, context):
                         m3,
                         tr,
                         o_layer,
+                        False,
                     ))
             if not faces and not children:
                 coll_def_cache[coll.name] = None
@@ -1364,6 +1402,7 @@ def export_skp(filepath, context):
                         m3,
                         tr,
                         ch_layer,
+                        is_exported_hidden(ch),
                     ))
                     continue
 
@@ -1401,6 +1440,7 @@ def export_skp(filepath, context):
                                     m3,
                                     tr,
                                     ch_layer,
+                                    is_exported_hidden(ch),
                                 ))
                     elif ch.parent == grp_obj and ch.type == "MESH" and ch.get("sketchup_own_geometry", False):
                         if ch.data is not None:
@@ -1443,6 +1483,7 @@ def export_skp(filepath, context):
                                     m3,
                                     tr,
                                     ch_layer,
+                                    is_exported_hidden(ch),
                                 ))
                     elif ch.type == "MESH" and ch.data is not None:
                         m_rel = relative_mesh_matrix(grp_obj, ch)
@@ -1490,9 +1531,12 @@ def export_skp(filepath, context):
     ]
 
     root_faces = []       # [(pts, mat_spec, layer_name)]
-    root_instances = []   # [(def_key, inst_name, m3, tr, layer_name)]
+    hidden_root_faces = []  # the same, for placements hidden by SketchUp's Hide
+    root_instances = []   # [(def_key, inst_name, m3, tr, layer_name, hidden)]
 
     for obj in top_items:
+        obj_hidden = is_exported_hidden(obj)
+        obj_root_faces = hidden_root_faces if obj_hidden else root_faces
         if is_linked_component_mesh(obj):
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
@@ -1502,7 +1546,7 @@ def export_skp(filepath, context):
                 )
                 if obj_faces:
                     for pts, spec in obj_faces:
-                        root_faces.append((pts, spec, obj_layer))
+                        obj_root_faces.append((pts, spec, obj_layer))
                     stats["objects_exported"] += 1
                 else:
                     stats["objects_skipped"] += 1
@@ -1520,6 +1564,7 @@ def export_skp(filepath, context):
                 m3,
                 tr,
                 obj_layer,
+                obj_hidden,
             ))
             stats["objects_exported"] += 1
         elif obj.type == "MESH":
@@ -1534,7 +1579,7 @@ def export_skp(filepath, context):
                 continue
             obj_layer = layer_of(obj)
             for pts, spec in obj_faces:
-                root_faces.append((pts, spec, obj_layer))
+                obj_root_faces.append((pts, spec, obj_layer))
             stats["objects_exported"] += 1
         elif _is_collection_empty(obj):
             coll = obj.instance_collection
@@ -1551,12 +1596,12 @@ def export_skp(filepath, context):
                     stats["objects_skipped"] += 1
                     continue
                 for pts, spec, f_layer in own_faces:
-                    root_faces.append((pts, spec, f_layer))
+                    obj_root_faces.append((pts, spec, f_layer))
                 stats["objects_exported"] += 1
                 continue
 
             if _try_invert(m_skp) is None:
-                added = flatten_collection_faces(coll, obj.matrix_world, obj_layer, root_faces)
+                added = flatten_collection_faces(coll, obj.matrix_world, obj_layer, obj_root_faces)
                 if added > 0:
                     stats["objects_exported"] += 1
                 else:
@@ -1576,13 +1621,14 @@ def export_skp(filepath, context):
                 m3,
                 tr,
                 obj_layer,
+                obj_hidden,
             ))
             stats["objects_exported"] += 1
         elif _is_group_empty(obj):
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
             if _try_invert(m_skp) is None:
-                added = flatten_group_subtree(obj, obj.matrix_world, obj_layer, root_faces)
+                added = flatten_group_subtree(obj, obj.matrix_world, obj_layer, obj_root_faces)
                 if added > 0:
                     stats["objects_exported"] += 1
                 else:
@@ -1602,6 +1648,7 @@ def export_skp(filepath, context):
                 m3,
                 tr,
                 obj_layer,
+                obj_hidden,
             ))
             stats["objects_exported"] += 1
 
@@ -1645,7 +1692,7 @@ def export_skp(filepath, context):
     for dk in ordered_defs:
         for _pts, spec, _lname in definitions[dk]["faces"]:
             ensure_material(spec)
-    for _pts, spec, _layer_name in root_faces:
+    for _pts, spec, _layer_name in root_faces + hidden_root_faces:
         ensure_material(spec)
 
     layer_handle_by_name = {}
@@ -1660,11 +1707,11 @@ def export_skp(filepath, context):
     for dk in ordered_defs:
         for _pts, _spec, lname in definitions[dk]["faces"]:
             ensure_layer(lname)
-        for _ck, _iname, _m3, _tr, lname in definitions[dk]["children"]:
+        for _ck, _iname, _m3, _tr, lname, _hidden in definitions[dk]["children"]:
             ensure_layer(lname)
-    for _pts, _spec, lname in root_faces:
+    for _pts, _spec, lname in root_faces + hidden_root_faces:
         ensure_layer(lname)
-    for _dk, _iname, _m3, _tr, lname in root_instances:
+    for _dk, _iname, _m3, _tr, lname, _hidden in root_instances:
         ensure_layer(lname)
 
     def_handles = {}
@@ -1681,36 +1728,40 @@ def export_skp(filepath, context):
                     stats["faces_written"] += 1
                 except Exception:
                     stats["faces_skipped"] += 1
-            for child_key, inst_name, m3, tr, lname in dinfo["children"]:
+            for child_key, inst_name, m3, tr, lname, hidden in dinfo["children"]:
                 comp.add_instance(
                     def_handles[child_key],
                     name=inst_name,
                     translation=tr,
                     matrix3x3=m3,
                     layer=layer_handle_by_name.get(lname) if lname else None,
+                    hidden=hidden,
                 )
                 stats["instances_written"] += 1
         def_handles[dk] = comp
         stats["definitions_written"] += 1
 
-    for pts, spec, lname in root_faces:
-        try:
-            builder.add_face(
-                pts,
-                layer=layer_handle_by_name.get(lname) if lname else None,
-                material=material_handle_by_key.get(spec[0]) if spec else None,
-            )
-            stats["faces_written"] += 1
-        except Exception:
-            stats["faces_skipped"] += 1
+    for faces, hidden in ((root_faces, False), (hidden_root_faces, True)):
+        for pts, spec, lname in faces:
+            try:
+                builder.add_face(
+                    pts,
+                    layer=layer_handle_by_name.get(lname) if lname else None,
+                    material=material_handle_by_key.get(spec[0]) if spec else None,
+                    hidden=hidden,
+                )
+                stats["faces_written"] += 1
+            except Exception:
+                stats["faces_skipped"] += 1
 
-    for dk, inst_name, m3, tr, lname in root_instances:
+    for dk, inst_name, m3, tr, lname, hidden in root_instances:
         builder.add_instance(
             def_handles[dk],
             name=inst_name,
             translation=tr,
             matrix3x3=m3,
             layer=layer_handle_by_name.get(lname) if lname else None,
+            hidden=hidden,
         )
         stats["instances_written"] += 1
 

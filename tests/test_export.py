@@ -244,7 +244,9 @@ def _fold_m13(m13):
 
 def _model_world_face_signature(model, min_area_sq_in=0.0):
     """Walks a parsed SkpModel's root faces and recursive component instances
-    in world space (inches), returning (face_count, total_area_sq_in, vertex_set)."""
+    in world space (inches), returning (face_count, total_area_sq_in, vertex_set).
+    Faces and instances hidden with SketchUp's Hide are left out, like the
+    hidden objects they come from are left out of Blender's depsgraph."""
     import math
     from openskp._core import multiply_matrices, transform_point
 
@@ -280,7 +282,7 @@ def _model_world_face_signature(model, min_area_sq_in=0.0):
     def walk_def(defn, world_m):
         nonlocal face_count, total_area
         for face in defn.faces.values():
-            if not face.loops:
+            if not face.loops or face.hidden:
                 continue
             outer = [transform_point(p, world_m) for p in loop_verts(defn, face.loops[0])]
             if len(outer) < 3:
@@ -301,7 +303,7 @@ def _model_world_face_signature(model, min_area_sq_in=0.0):
                     verts.add((round(px, 6), round(py, 6), round(pz, 6)))
         for inst in defn.instances:
             child_def = model.definitions.get(inst.ref_idx)
-            if child_def is None:
+            if child_def is None or inst.hidden:
                 continue
             walk_def(child_def, multiply_matrices(world_m, inst.matrix))
 
@@ -1495,7 +1497,7 @@ def test_linked_duplicates_export_round_trip():
         assert sig_nhid[0] == 22, sig_nhid
         assert_matches_depsgraph(m_nhid, tmp, "nested_brackets_hidden")
 
-        # --- 3. Instance-inherited paint round-trip (inherited_paint_2021.skp: 4 visible placements) ---
+        # --- 3. Instance-inherited paint round-trip (inherited_paint_2021.skp: 4 visible placements + 1 hidden) ---
         paint_src = os.path.join(fixtures_dir, "linked_duplicates", "inherited_paint_2021.skp")
         paint_rt = os.path.join(tmp, "panel_inherited_rt.skp")
 
@@ -1505,12 +1507,14 @@ def test_linked_duplicates_export_round_trip():
         vis_panels = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.visible_get()]
         # Visible placements: RedA, RedMirroredX (share 1 Red mesh), BlueScaled (1 Blue mesh),
         # UnpaintedMirroredZ (1 unpainted mesh). HiddenInst is hidden in SketchUp and OnHiddenTag is
-        # on the hidden tag HiddenTag, so neither is visible and neither is exported.
+        # on the hidden tag HiddenTag, so neither is visible. HiddenInst (red, sharing RedA's
+        # definition) is exported with SketchUp's Hide flag; OnHiddenTag is not exported.
         assert len(vis_panels) == 4 and len({o.data for o in vis_panels}) == 3
 
         st_paint = export_skp.export_skp(paint_rt, bpy.context)
-        assert st_paint["definitions_written"] == 3 and st_paint["instances_written"] == 4, st_paint
+        assert st_paint["definitions_written"] == 3 and st_paint["instances_written"] == 5, st_paint
         m_prt = openskp.SkpFile.open(paint_rt).parse()
+        assert sorted(i.name for i in m_prt.root.instances if i.hidden) == ["HiddenInst"]
         assert {tuple(m.color[:3]) for m in m_prt.materials} == {(220, 30, 40), (30, 80, 220)}
         want_paint_sig = assert_matches_depsgraph(m_prt, tmp, "inherited_paint_rt")
 
@@ -1518,7 +1522,8 @@ def test_linked_duplicates_export_round_trip():
         import_skp.import_skp(paint_rt, bpy.context, keep_hierarchy=True, linked_duplicates=True)
         bpy.context.view_layer.update()
         panel_reimp = [o for o in bpy.context.scene.objects if o.type == "MESH"]
-        assert len(panel_reimp) == 4 and len({o.data for o in panel_reimp}) == 3
+        assert len(panel_reimp) == 5 and len({o.data for o in panel_reimp}) == 3
+        assert [o.name for o in panel_reimp if o.get("sketchup_hidden") and o.hide_viewport] == ["HiddenInst"]
         dg_paint_reimp = os.path.join(tmp, "dg_paint_reimp.skp")
         _depsgraph_export_scene_to_skp(dg_paint_reimp, bpy.context)
         got_paint_reimp = _model_world_face_signature(openskp.SkpFile.open(dg_paint_reimp).parse())
@@ -1771,6 +1776,91 @@ def test_linked_duplicates_export_round_trip():
     print("test_linked_duplicates_export_round_trip: OK (groups, edits, modifiers, single-user, object slots, 300x1,500 speed)")
 
 
+def test_hidden_placements_export_hidden():
+    """A group or component hidden in SketchUp (imported hidden, marked
+    ``sketchup_hidden``) and still hidden in Blender is exported with
+    SketchUp's Hide flag instead of being left out, with what is inside it as
+    its normal content; shown again in Blender, it is exported shown.
+    sdk_scene_hidden_back_uv_2021.skp was made with SketchUp's own library."""
+    import tempfile
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "sdk_scene_hidden_back_uv_2021.skp")
+    hidden_at_root = {"HiddenCompInst", "HiddenOuterInst", "HiddenGroup"}
+    shown_at_root = {"VisibleOuterInst", "MixedCopyA", "MixedCopyB", "PaintedParentInst"}
+    modes = {
+        "flat": {},
+        "keep_hierarchy": {"keep_hierarchy": True},
+        "linked_duplicates": {"linked_duplicates": True},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for mode, options in modes.items():
+            _reset_clean_scene()
+            import_skp.import_skp(path, bpy.context, **options)
+            bpy.context.view_layer.update()
+            out = os.path.join(tmp, f"hidden_{mode}.skp")
+            export_skp.export_skp(out, bpy.context)
+            model = openskp.SkpFile.open(out).parse()
+            root = {i.name: i for i in model.root.instances}
+            assert len(root) == len(model.root.instances), (mode, [i.name for i in model.root.instances])
+            assert not any(f.hidden for f in model.root.faces.values()), mode
+            if mode == "flat":
+                # A flat import has no object for the two outer placements (nothing of their own) and
+                # keeps no nesting: InnerHiddenInst is its own hidden placement at the root, and
+                # InnerVisibleInst, hidden only because HiddenOuterInst is, is left out like before.
+                want_hidden = {"HiddenCompInst", "InnerHiddenInst", "HiddenGroup"}
+                want_shown = shown_at_root - {"VisibleOuterInst"}
+            else:
+                want_hidden, want_shown = hidden_at_root, shown_at_root
+                inner = {
+                    c.name: c.hidden
+                    for name in ("VisibleOuterInst", "HiddenOuterInst")
+                    for c in model.definitions[root[name].ref_idx].instances
+                }
+                assert inner == {"InnerHiddenInst": True, "InnerVisibleInst": False}, (mode, inner)
+            assert set(root) == want_hidden | want_shown, (mode, sorted(root))
+            assert {n for n, i in root.items() if i.hidden} == want_hidden, (mode, sorted(root))
+
+            # Shown again in Blender, HiddenCompInst is exported shown.
+            comp = next(
+                o for o in bpy.context.scene.objects
+                if o.name == "HiddenCompInst" and o.get("sketchup_hidden")
+            )
+            comp.hide_viewport = False
+            comp.hide_set(False)
+            bpy.context.view_layer.update()
+            out_shown = os.path.join(tmp, f"hidden_{mode}_shown.skp")
+            export_skp.export_skp(out_shown, bpy.context)
+            shown = {i.name: i.hidden for i in openskp.SkpFile.open(out_shown).parse().root.instances}
+            assert shown["HiddenCompInst"] is False, (mode, shown)
+            assert {n for n, h in shown.items() if h} == want_hidden - {"HiddenCompInst"}, (mode, shown)
+            print(f"  {mode}: {len(root)} root placements, hidden: {sorted(want_hidden)}")
+
+        # Exported as loose faces, a placement hidden in SketchUp writes hidden faces; an object only
+        # hidden in Blender is still left out.
+        _reset_clean_scene()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+        su_hidden_cube = bpy.context.active_object
+        su_hidden_cube["sketchup_hidden"] = True
+        su_hidden_cube.hide_viewport = True
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(3.0, 0.0, 0.0))
+        bpy.context.active_object.hide_viewport = True
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(6.0, 0.0, 0.0))
+        for o in bpy.context.scene.objects:
+            o.select_set(False)
+        bpy.context.view_layer.update()
+        out_loose = os.path.join(tmp, "hidden_loose.skp")
+        export_skp.export_skp(out_loose, bpy.context)
+        loose_faces = list(openskp.SkpFile.open(out_loose).parse().root.faces.values())
+        assert len(loose_faces) == 12, len(loose_faces)
+        assert sum(1 for f in loose_faces if f.hidden) == 6, [f.hidden for f in loose_faces]
+
+    _reset_clean_scene()
+    print("test_hidden_placements_export_hidden: OK")
+
+
 def test_small_edit_in_scaled_linked_group_is_kept():
     """Group meshes share a definition only when they are identical: 0.0015 in
     in the group's own frame is 0.15 in where the group is placed at 100x."""
@@ -1909,5 +1999,6 @@ if __name__ == "__main__":
     test_blender_edge_cases_and_review_regressions()
     test_review_round2_regressions()
     test_linked_duplicates_export_round_trip()
+    test_hidden_placements_export_hidden()
     test_small_edit_in_scaled_linked_group_is_kept()
     test_export_reads_shader_node_group_colours_and_textures()
