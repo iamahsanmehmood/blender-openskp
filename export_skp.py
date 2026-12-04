@@ -88,6 +88,57 @@ def _polygon_area_sq(pts) -> float:
     return 0.25 * (cx * cx + cy * cy + cz * cz)
 
 
+def _writer_plane_check(pts) -> str:
+    """How openskp's writer will take ``pts`` as one face: ``"ok"``,
+    ``"warped"`` (rejected as not coplanar) or ``"degenerate"`` (no plane).
+
+    Same plane fit (Newell) and tolerance (1e-6 of the face's span) as the
+    writer's own check, so the verdict matches it exactly. That tolerance is
+    much tighter than ``_is_planar``'s: far from the origin, Blender's float32
+    coordinates alone put a flat quad that far off its plane (#45)."""
+    n = len(pts)
+    nx = ny = nz = 0.0
+    for i in range(n):
+        x0, y0, z0 = pts[i]
+        x1, y1, z1 = pts[(i + 1) % n]
+        nx += (y0 - y1) * (z0 + z1)
+        ny += (z0 - z1) * (x0 + x1)
+        nz += (x0 - x1) * (y0 + y1)
+    length = (nx * nx + ny * ny + nz * nz) ** 0.5
+    if length < 1e-9:
+        return "degenerate"
+    if n <= 3:
+        return "ok"
+    nx, ny, nz = nx / length, ny / length, nz / length
+    cx = sum(p[0] for p in pts) / n
+    cy = sum(p[1] for p in pts) / n
+    cz = sum(p[2] for p in pts) / n
+    d = nx * cx + ny * cy + nz * cz
+    span = max(max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3))
+    tol = max(span, 1.0) * 1e-6
+    for p in pts:
+        if abs(nx * p[0] + ny * p[1] + nz * p[2] - d) > tol:
+            return "warped"
+    return "ok"
+
+
+def _writable_pieces(pts, tris):
+    """``[pts]`` when the writer takes ``pts`` as one face. Otherwise the
+    polygon's own Blender triangles (``tris``: index triples into ``pts``),
+    so a face the writer rejects is split instead of lost (#45)."""
+    check = _writer_plane_check(pts)
+    if check == "ok":
+        return [pts]
+    if check == "degenerate" or not tris:
+        return []
+    pieces = []
+    for a, b, c in tris:
+        tri = [pts[a], pts[b], pts[c]]
+        if _writer_plane_check(tri) == "ok":
+            pieces.append(tri)
+    return pieces
+
+
 def _is_planar(mesh, polygon):
     verts = [mesh.vertices[vi].co for vi in polygon.vertices]
     if len(verts) <= 3:
@@ -437,27 +488,41 @@ def _material_spec(mat, all_material_names=None):
 
 
 def _build_local_mesh_polys(mesh):
-    """Extracts local-space polygons ``([Vector, ...], material_index)`` once
-    for a ``bpy.types.Mesh``, triangulating only genuinely non-planar faces."""
+    """Extracts local-space polygons ``([Vector, ...], material_index, tris)``
+    once for a ``bpy.types.Mesh``, triangulating only genuinely non-planar
+    faces. ``tris`` holds a whole polygon's own Blender triangles as index
+    triples into its points (``None`` for a triangle), for when the writer
+    turns out to reject the polygon in its final coordinates (#45)."""
     polys = []
     verts = mesh.vertices
     needs_triangulation = {
         poly.index for poly in mesh.polygons if not _is_planar(mesh, poly)
     }
 
+    tris_by_poly = {}
+    if any(poly.loop_total > 3 for poly in mesh.polygons):
+        mesh.calc_loop_triangles()
+        polygons = mesh.polygons
+        for tri in mesh.loop_triangles:
+            pi = tri.polygon_index
+            if pi in needs_triangulation:
+                continue
+            start = polygons[pi].loop_start
+            tris_by_poly.setdefault(pi, []).append(tuple(li - start for li in tri.loops))
+
     for poly in mesh.polygons:
         if poly.index in needs_triangulation:
             continue
         cos = [verts[vi].co.copy() for vi in poly.vertices]
-        polys.append((cos, poly.material_index))
+        tris = tuple(tris_by_poly[poly.index]) if len(cos) > 3 and poly.index in tris_by_poly else None
+        polys.append((cos, poly.material_index, tris))
 
     if needs_triangulation:
-        mesh.calc_loop_triangles()
         for tri in mesh.loop_triangles:
             if tri.polygon_index not in needs_triangulation:
                 continue
             cos = [verts[vi].co.copy() for vi in tri.vertices]
-            polys.append((cos, tri.material_index))
+            polys.append((cos, tri.material_index, None))
 
     return polys, 0
 
@@ -527,13 +592,17 @@ def _extract_mesh_faces(
     num_specs = len(specs)
 
     faces = []
-    for cos, mat_index in local_polys:
+    for cos, mat_index, tris in local_polys:
         pts = [_world_point(transform, co) for co in cos]
         if _polygon_area_sq(pts) == 0.0:
             stats["faces_skipped"] += 1
             continue
+        pieces = _writable_pieces(pts, tris)
+        if not pieces:
+            stats["faces_skipped"] += 1
+            continue
         spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-        faces.append((pts, spec))
+        faces.extend((piece, spec) for piece in pieces)
     return faces
 
 
@@ -1079,7 +1148,7 @@ def export_skp(filepath, context):
         num_specs = len(specs)
         faces = []
         skipped = 0
-        for cos, mat_index in local_polys:
+        for cos, mat_index, tris in local_polys:
             pts = [
                 (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)
                 for co in cos
@@ -1087,8 +1156,12 @@ def export_skp(filepath, context):
             if _polygon_area_sq(pts) == 0.0:
                 skipped += 1
                 continue
+            pieces = _writable_pieces(pts, tris)
+            if not pieces:
+                skipped += 1
+                continue
             spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-            faces.append((pts, spec, face_layer))
+            faces.extend((piece, spec, face_layer) for piece in pieces)
         return faces, skipped
 
     def extract_own_mesh_faces_cached(ch, own_face_layer):
