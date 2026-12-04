@@ -1906,6 +1906,94 @@ def test_small_edit_in_scaled_linked_group_is_kept():
     print("test_small_edit_in_scaled_linked_group_is_kept: OK")
 
 
+def test_faces_the_writer_rejects_are_split_not_dropped():
+    """#45: openskp's writer only takes a face whose corners lie within 1e-6
+    of its span of one plane. Quads far from the origin (Blender stores
+    float32 coordinates) and quads warped a hair miss that, and were dropped,
+    leaving holes in SketchUp. They must come back as Blender's own triangles:
+    nothing skipped, the same vertices, no new open edges, the same area."""
+    import tempfile
+
+    import openskp
+
+    _reset_clean_scene()
+    verts, faces = [], []
+    # A leaning wall strip about 115 m from the origin, like a building
+    # placed in survey coordinates. Every quad is a parallelogram (flat), but
+    # float32 rounding of its corners puts it off its plane by more than the
+    # writer allows.
+    x0, y0, dx, dy = 70.98, 89.18, -0.1201, 0.5563
+    rows = 41
+    for k in range(rows):
+        lean_x, lean_y, z = k * 1.3e-4, k * 3.1e-5, 0.1 + k * 0.2236
+        verts += [(x0 + lean_x, y0 + lean_y, z), (x0 + dx + lean_x, y0 + dy + lean_y, z)]
+    for k in range(rows - 1):
+        a = 2 * k
+        faces.append((a, a + 1, a + 3, a + 2))
+    # A concave quad warped a hair (planar enough for the add-on's own test,
+    # not for the writer's). Fanned from its first corner it would overlap
+    # itself; Blender's triangles cut along the inside diagonal.
+    base = len(verts)
+    verts += [(0, 0, 0), (1, 0.6, 0), (2, 0, 0), (1, 2, 3e-5)]
+    faces.append((base, base + 1, base + 2, base + 3))
+    mesh = bpy.data.meshes.new("FarWall")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new("FarWall", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+
+    used = {v for p in mesh.polygons for v in p.vertices}
+    want_area = sum(p.area for p in mesh.polygons) * METRES_TO_INCHES ** 2
+    concave_area = mesh.polygons[-1].area * METRES_TO_INCHES ** 2
+
+    def open_edges(loops):
+        count = {}
+        for loop in loops:
+            for i in range(len(loop)):
+                key = frozenset((loop[i], loop[i - 1]))
+                count[key] = count.get(key, 0) + 1
+        return sum(1 for n in count.values() if n == 1)
+
+    want_open = open_edges([list(p.vertices) for p in mesh.polygons])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "far_wall.skp")
+        st = export_skp.export_skp(out, bpy.context)
+        assert st["faces_skipped"] == 0, st
+        model = openskp.SkpFile.open(out).parse()
+
+    edges = {e.id: (e.v1_id, e.v2_id) for e in model.root.edges.values()}
+    vs = model.root.vertices
+
+    def loop_ids(face):
+        return [edges[eid][0] if sign == 1 else edges[eid][1] for eid, sign in face.loops[0]]
+
+    def loop_area(ids):
+        p = [(vs[i].x, vs[i].y, vs[i].z) for i in ids]
+        cx = cy = cz = 0.0
+        for i in range(1, len(p) - 1):
+            u = [p[i][k] - p[0][k] for k in range(3)]
+            v = [p[i + 1][k] - p[0][k] for k in range(3)]
+            cx += u[1] * v[2] - u[2] * v[1]
+            cy += u[2] * v[0] - u[0] * v[2]
+            cz += u[0] * v[1] - u[1] * v[0]
+        return 0.5 * (cx * cx + cy * cy + cz * cz) ** 0.5
+
+    loops = [loop_ids(f) for f in model.root.faces.values()]
+    split = sum(1 for ids in loops if len(ids) == 3)
+    assert split >= 4, f"expected some quads split by the writer's tolerance, got {split} triangles"
+    assert len(vs) == len(used), (len(vs), len(used))
+    assert open_edges(loops) == want_open, (open_edges(loops), want_open)
+    got_area = sum(loop_area(ids) for ids in loops)
+    assert abs(got_area - want_area) < 1e-6 * want_area, (got_area, want_area)
+    near_origin = [ids for ids in loops if max(vs[i].x for i in ids) < 100.0]
+    got_concave = sum(loop_area(ids) for ids in near_origin)
+    assert abs(got_concave - concave_area) < 1e-3, (got_concave, concave_area)
+    _reset_clean_scene()
+
+    print(f"test_faces_the_writer_rejects_are_split_not_dropped: OK ({split} triangles, none dropped)")
+
+
 def test_export_reads_shader_node_group_colours_and_textures():
     """Verifies ``export_skp`` reads colours, alpha, and replaced texture images
     from the per-material ``ShaderNodeGroup`` layout (#41) — including edited
@@ -2001,4 +2089,5 @@ if __name__ == "__main__":
     test_linked_duplicates_export_round_trip()
     test_hidden_placements_export_hidden()
     test_small_edit_in_scaled_linked_group_is_kept()
+    test_faces_the_writer_rejects_are_split_not_dropped()
     test_export_reads_shader_node_group_colours_and_textures()

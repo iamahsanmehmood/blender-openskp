@@ -119,10 +119,13 @@ class EXPORT_OT_openskp(bpy.types.Operator, ExportHelper):
             if stats.get("instances_written")
             else ""
         )
+        skipped_note = (
+            f", {stats['faces_skipped']} faces skipped" if stats.get("faces_skipped") else ""
+        )
         self.report(
-            {"INFO"},
+            {"WARNING"} if stats.get("faces_skipped") else {"INFO"},
             f"Exported {stats['faces_written']} faces{comp_note} "
-            f"({stats['objects_skipped']} objects skipped)",
+            f"({stats['objects_skipped']} objects skipped{skipped_note})",
         )
         return {"FINISHED"}
 
