@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- feat(export): write SketchUp's Hide flag for groups and components imported hidden and still hidden in Blender
-- fix(export): faces SketchUp's file format can't store as one flat polygon (quads far from the origin, where Blender's coordinates round off their plane, or warped a hair) are written as Blender's own triangles instead of being left out, which left holes in SketchUp (#45)
-- fix(export): the export message says how many faces were skipped
+## [0.7.0] - 2026-12-04
+
+- feat(export): write SketchUp's Hide flag for groups and components imported hidden and still hidden in Blender (#55)
+- fix(export): faces SketchUp's file format can't store as one flat polygon (quads far from the origin, where Blender's coordinates round off their plane, or warped a hair) are written as Blender's own triangles instead of being left out, which left holes in SketchUp (#45, #56)
+- fix(export): the export message says how many faces were skipped (#56)
 
 ## [0.6.0] - 2026-12-04
 
