@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- chore: bundle openskp 1.8.0
+- fix(import): place text labels at their anchor plus the leader, which SketchUp stores as a vector (pushpin leaders in the owner's space, view-based leaders in the saved view's frame); labels of files made in SketchUp were in the wrong place
+- fix(import): join the two sides of a face that has one textured material placed differently on each side into one polygon whose back reads `UVMap_back`, instead of two polygons lying in each other
+- fix(import): don't show the library's advice to install Pillow for recoloured textures; the add-on tints them itself
+
 ## [0.5.0] - 2026-12-04
 
 - feat(import,export): build one shared shader node group per SketchUp material across single-sided and `Front | Back` materials, and read colours and textures from it on export (#41)
