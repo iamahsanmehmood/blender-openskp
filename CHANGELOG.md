@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 - fix(export): write each SketchUp face back whole, holes included, instead of the triangles import cut it into, which showed every triangulation line in SketchUp; import marks SketchUp's own edges (`sketchup_edge` edge attribute) so faces side by side stay apart, and flat same-material triangles of other meshes are joined too
 - feat(export): write texture images, placed on each face by its UVs at the tile size the faces show, instead of the image's average colour
 - fix(export): a face painted only on its back keeps the paint on its back, where it used to move to the front
