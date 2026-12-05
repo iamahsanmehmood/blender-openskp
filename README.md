@@ -104,12 +104,12 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 
 | | Import | Export |
 |---|---|---|
-| **Faces** | Triangulated meshes, with holes cut correctly. Shared vertices are welded; UV seams are kept. | Planar polygons stay whole; only non-planar ones are triangulated. |
+| **Faces** | Triangulated meshes, with holes cut correctly. Shared vertices are welded; UV seams are kept. SketchUp's own edges are marked (see [below](#exporting)). | Each SketchUp face is written back whole, holes included. Planar polygons stay whole; only non-planar ones are triangulated. |
 | **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Not exported |
 | **Components and groups** | Collection instances, or linked duplicates; with the hierarchy as Empties | Collection instances, linked duplicates and imported hierarchy Empties become SketchUp components and instances, with position, rotation, scale and mirroring |
 | **Materials** (colour and opacity) | One material per SketchUp material, named after it, built on a shared shader node group | One SketchUp material per Blender material, including edits you make in the node group |
-| **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | Written as the image's average colour; the image itself isn't exported yet |
-| **Front and back paint** | Both sides, in one `Front \| Back` material | Front side only |
+| **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | The image itself, placed by the UVs. Colorized (tinted) textures are written as their average colour |
+| **Front and back paint** | Both sides, in one `Front \| Back` material | One side: the painted one, or the front when both are |
 | **Tags** (layers) | One collection per tag; hidden tags import hidden | Each object's collection becomes its tag |
 | **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Not exported |
 | **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Not exported |
@@ -203,20 +203,32 @@ A few details:
   back with its components intact: select the placed Empties, or nothing.
 - **Plain meshes** stay loose geometry at the top level of the file, even
   when parented to an Empty or armature.
+- **Faces:** import cuts each SketchUp face into triangles, and marks the
+  mesh edges that are SketchUp's own in a `sketchup_edge` edge attribute.
+  Export joins the triangles back into the faces they came from, holes
+  included, so SketchUp shows no triangulation lines; two faces side by side
+  stay two. Triangles of meshes made in Blender (or imported by an earlier
+  version) are joined where they lie flat against each other with one
+  material.
 - **Tags:** an object's collection becomes its SketchUp tag. Objects left in
   the default, unrenamed `Collection` go to SketchUp's default tag.
 - **Materials:** each polygon's material becomes a SketchUp material, with
   its colour and opacity; one SketchUp material per Blender material. A
   polygon with no material is exported unpainted.
+- **Textures:** a material whose Base Color reads an Image Texture node is
+  written with its image (PNG, JPEG and TIFF as they are, other formats as
+  PNG), placed on each face by the mesh's UVs, at the tile size the faces
+  show it. A colorized texture, or a colour built from other nodes, is
+  written as one colour.
 - **File version:** SketchUp 2017 format, which opens in SketchUp 2017 and
   every later version.
 
 ## Limitations
 
-**Export doesn't write yet:** texture images (a textured material exports as
-its average colour), back-side paint, scenes, texts and dimensions, and loose
-edges. Faces with holes are written as the polygons Blender has around the
-hole, not as one face with a hole.
+**Export doesn't write yet:** the back paint of faces painted on both sides
+(the front is written), SketchUp's colorize tint (a tinted texture is
+written as its average colour), soft and smooth edges, scenes, texts and
+dimensions, and loose edges.
 
 **Import:**
 

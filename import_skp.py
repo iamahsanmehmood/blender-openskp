@@ -168,6 +168,74 @@ _TEXTURE_EXTENSIONS = {
 # not reliably there, so a material with one is built without it, and the import says so.
 _UNLOADABLE_TEXTURES = {"image/gif": "GIF"}
 
+# The parsed file's definitions while an import runs, so each mesh can mark
+# which of its edges are real SketchUp edges (see _sketchup_edge_keys).
+_EDGE_SOURCE = {"defs": None, "cache": {}}
+
+# Boolean edge attribute: True on mesh edges that are edges in SketchUp, False
+# on the ones triangulation added. The exporter joins triangles back into one
+# face only across edges that aren't SketchUp's.
+SKETCHUP_EDGE_ATTRIBUTE = "sketchup_edge"
+
+
+def _sketchup_edge_keys(definition_id, zup_vertices):
+    """The SketchUp edges of a definition's faces, as ``frozenset`` pairs of
+    the exact float32 positions its mesh vertices get (the same conversion
+    openskp applies to a scene's positions: inches to metres, glTF Y-up,
+    then Blender Z-up when ``zup_vertices``). ``None`` when the parsed file
+    isn't available."""
+    defs = _EDGE_SOURCE["defs"]
+    if defs is None:
+        return None
+    key = (definition_id, bool(zup_vertices))
+    cache = _EDGE_SOURCE["cache"]
+    if key in cache:
+        return cache[key]
+    d = defs.get(definition_id)
+    builder = d.get("builder") if isinstance(d, dict) else None
+    if builder is None:
+        cache[key] = None
+        return None
+    from array import array
+
+    from openskp._face_groups import reconstruct_loop_vertices
+
+    f32 = array("f", [0.0, 0.0, 0.0])
+    position = {}
+
+    def pos(vid):
+        p = position.get(vid)
+        if p is None:
+            v = builder.vertices[vid]
+            f32[0] = v[0] * _INCH_TO_M
+            f32[1] = v[2] * _INCH_TO_M
+            f32[2] = -v[1] * _INCH_TO_M
+            x, y, z = f32
+            p = position[vid] = (x, -z, y) if zup_vertices else (x, y, z)
+        return p
+
+    keys = set()
+    try:
+        for face in builder.faces.values():
+            for loop in face.get("loops") or ():
+                ids = [vid for vid in reconstruct_loop_vertices(loop, builder.edges) if vid in builder.vertices]
+                for i in range(len(ids)):
+                    keys.add(frozenset((pos(ids[i - 1]), pos(ids[i]))))
+    except Exception:  # noqa: BLE001
+        keys = None
+    cache[key] = keys
+    return keys
+
+
+def _mark_sketchup_edges(mesh, out_verts, edge_keys):
+    """Stores which of ``mesh``'s edges are SketchUp edges (``edge_keys``)."""
+    if edge_keys is None or not mesh.edges:
+        return
+    flags = [frozenset((out_verts[e.vertices[0]], out_verts[e.vertices[1]])) in edge_keys for e in mesh.edges]
+    attr = mesh.attributes.new(SKETCHUP_EDGE_ATTRIBUTE, "BOOLEAN", "EDGE")
+    attr.data.foreach_set("value", flags)
+
+
 
 def _get_or_build_texture_image(texture_index, textures, image_cache):
     """Returns the Blender Image for textures[texture_index], loading and
@@ -918,6 +986,7 @@ def _build_mesh_datablock(
             back_layer.data.foreach_set("uv", back_uvs)
 
     mesh.update()
+    _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices))
     return mesh
 
 
@@ -2343,7 +2412,16 @@ def check_bundled_libraries():
         )
 
 
-def import_skp(
+def import_skp(*args, **kwargs):
+    """See :func:`_import_skp`."""
+    try:
+        return _import_skp(*args, **kwargs)
+    finally:
+        _EDGE_SOURCE["defs"] = None
+        _EDGE_SOURCE["cache"] = {}
+
+
+def _import_skp(
     filepath,
     context=None,
     keep_hierarchy=False,
@@ -2379,11 +2457,20 @@ def import_skp(
         # Keep TIFF, TGA and GIF textures in their source format in the scene so Blender can load
         # TIFF/TGA and report GIF.
         options = {"original_textures": True, "unpainted_faces": unpainted_faces}
-        if linked_duplicates and type(skp).build_instanced_scene is openskp.SkpFile.build_instanced_scene:
+        if type(skp).build_instanced_scene is openskp.SkpFile.build_instanced_scene:
+            # SkpFile.build_instanced_scene's own two steps, keeping the raw
+            # parse: linked duplicates read their node kinds from it, and
+            # every mesh marks its SketchUp edges from it.
             from openskp import _core, instanced_scene
+            from openskp.errors import SkpParseError
 
             raw_parsed = _core.full_parse(str(skp.path))
-            scene = instanced_scene.build_instanced_scene(raw_parsed, **options)
+            try:
+                scene = instanced_scene.build_instanced_scene(raw_parsed, **options)
+            except (SkpParseError, RecursionError, MemoryError):
+                raise
+            except Exception as e:
+                raise SkpParseError(f"Failed while building scene: {e}", stage="build_scene") from e
         else:
             scene = skp.build_instanced_scene(**options)
             raw_parsed = getattr(skp, "_parsed", None)
@@ -2408,6 +2495,8 @@ def import_skp(
         print(f"openskp: warning: {message}")
     print(f"openskp: parsed in {time.time() - t0:.1f}s, building objects...")
 
+    _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
+    _EDGE_SOURCE["cache"] = {}
     resources_by_id = {r.id: r for r in scene.mesh_resources}
     collection_cache = {}
     curve_resources_by_id = {r.id: r for r in getattr(scene, "curve_resources", None) or []}

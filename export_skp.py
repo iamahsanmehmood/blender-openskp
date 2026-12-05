@@ -20,7 +20,11 @@ selected) to a new ``.skp`` file:
 from __future__ import annotations
 
 import math
+import os
 import re
+import struct
+import zlib
+from collections import namedtuple
 
 import bpy
 import mathutils
@@ -123,20 +127,334 @@ def _writer_plane_check(pts) -> str:
 
 
 def _writable_pieces(pts, tris):
-    """``[pts]`` when the writer takes ``pts`` as one face. Otherwise the
-    polygon's own Blender triangles (``tris``: index triples into ``pts``),
-    so a face the writer rejects is split instead of lost (#45)."""
+    """Corner index lists into ``pts``: ``[all of them]`` when the writer
+    takes ``pts`` as one face. Otherwise the polygon's own Blender triangles
+    (``tris``: index triples into ``pts``), so a face the writer rejects is
+    split instead of lost (#45)."""
     check = _writer_plane_check(pts)
     if check == "ok":
-        return [pts]
+        return [list(range(len(pts)))]
     if check == "degenerate" or not tris:
         return []
     pieces = []
     for a, b, c in tris:
-        tri = [pts[a], pts[b], pts[c]]
-        if _writer_plane_check(tri) == "ok":
-            pieces.append(tri)
+        if _writer_plane_check([pts[a], pts[b], pts[c]]) == "ok":
+            pieces.append([a, b, c])
     return pieces
+
+
+class _SkpFace(list):
+    """One face for the writer: its outer loop (points in inches), plus the
+    ``holes`` cut out of it and its texture pins ``uv`` (the writer's
+    ``front_uv``, or ``None``). ``parts`` are the faces it was merged from,
+    written instead if the writer refuses the merged face."""
+
+    __slots__ = ("holes", "uv", "parts")
+
+    def __init__(self, pts, holes=(), uv=None, parts=()):
+        super().__init__(pts)
+        self.holes = holes
+        self.uv = uv
+        self.parts = parts
+
+
+# A textured material's image, by name in bpy.data.images, and whether its
+# faces read the back side's UVs (``UVMap_back``) rather than the front's.
+_TextureRef = namedtuple("_TextureRef", ("image_name", "back"))
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _uv_pins(pts, uvs):
+    """Three ``(point, (u, v))`` pins that fix ``pts``'s texture mapping
+    (``uvs``: one per corner, in tiles), or ``None`` when there are no UVs or
+    they don't span an area. Picks the corners that make the largest
+    triangle, so the fit is as well-conditioned as the face allows."""
+    if uvs is None or len(uvs) != len(pts) or len(pts) < 3:
+        return None
+    n = len(pts)
+    a = 0
+    b = max(range(n), key=lambda i: _dot(_sub(pts[i], pts[a]), _sub(pts[i], pts[a])))
+    ab = _sub(pts[b], pts[a])
+
+    def area2(i):
+        c = _cross(ab, _sub(pts[i], pts[a]))
+        return _dot(c, c)
+
+    c = max(range(n), key=area2)
+    if area2(c) <= 1e-18:
+        return None
+    (u0, v0), (u1, v1), (u2, v2) = uvs[a], uvs[b], uvs[c]
+    if abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) <= 1e-12:
+        return None
+    return [(tuple(pts[i]), (float(uvs[i][0]), float(uvs[i][1]))) for i in (a, b, c)]
+
+
+def _uv_affine(pins):
+    """The affine map ``point -> (u, v)`` that ``pins`` define on their plane."""
+    (p0, t0), (p1, t1), (p2, t2) = pins
+    e1, e2 = _sub(p1, p0), _sub(p2, p0)
+    g11, g12, g22 = _dot(e1, e1), _dot(e1, e2), _dot(e2, e2)
+    det = g11 * g22 - g12 * g12
+    du1, dv1 = t1[0] - t0[0], t1[1] - t0[1]
+    du2, dv2 = t2[0] - t0[0], t2[1] - t0[1]
+
+    def uv_at(q):
+        d = _sub(q, p0)
+        r1, r2 = _dot(d, e1), _dot(d, e2)
+        s = (r1 * g22 - r2 * g12) / det
+        t = (r2 * g11 - r1 * g12) / det
+        return (t0[0] + s * du1 + t * du2, t0[1] + s * dv1 + t * dv2)
+
+    return uv_at
+
+
+def _tile_size_from_pins(pins):
+    """How many inches one tile of the texture covers along U and V on the
+    face ``pins`` position, or ``None`` when they don't define it."""
+    (p0, t0), (p1, t1), (p2, t2) = pins
+    du1, dv1 = t1[0] - t0[0], t1[1] - t0[1]
+    du2, dv2 = t2[0] - t0[0], t2[1] - t0[1]
+    det = du1 * dv2 - du2 * dv1
+    if abs(det) <= 1e-12:
+        return None
+    e1, e2 = _sub(p1, p0), _sub(p2, p0)
+    # e1 = Pu*du1 + Pv*dv1 and e2 = Pu*du2 + Pv*dv2, solved for Pu and Pv.
+    pu = tuple((e1[k] * dv2 - e2[k] * dv1) / det for k in range(3))
+    pv = tuple((e2[k] * du1 - e1[k] * du2) / det for k in range(3))
+    w, h = math.sqrt(_dot(pu, pu)), math.sqrt(_dot(pv, pv))
+    if not (1e-6 < w < 1e9 and 1e-6 < h < 1e9):
+        return None
+    return w, h
+
+
+def _loop_area_along(loop, normal):
+    """Signed area of ``loop`` seen along ``normal`` (positive when it winds
+    counter-clockwise around it)."""
+    sx = sy = sz = 0.0
+    n = len(loop)
+    for i in range(n):
+        c = _cross(loop[i], loop[(i + 1) % n])
+        sx += c[0]
+        sy += c[1]
+        sz += c[2]
+    return 0.5 * (sx * normal[0] + sy * normal[1] + sz * normal[2])
+
+
+def _merge_triangle_group(tris_pts):
+    """The outer loop and holes of the region a connected group of
+    same-facing, coplanar triangles covers, or ``None`` when the region isn't
+    one face the writer will take (it touches itself at a corner, its loops
+    don't add up to the triangles' area, or it's off-plane by the writer's
+    tolerance)."""
+    count = {}
+    for t in tris_pts:
+        for i in range(3):
+            a, b = t[i], t[(i + 1) % 3]
+            if count.get((b, a), 0) > 0:
+                count[(b, a)] -= 1
+            else:
+                count[(a, b)] = count.get((a, b), 0) + 1
+    nxt = {}
+    for (a, b), n in count.items():
+        if n == 0:
+            continue
+        if n > 1 or a in nxt:
+            return None
+        nxt[a] = b
+    loops = []
+    while nxt:
+        start = next(iter(nxt))
+        loop = [start]
+        cur = nxt.pop(start)
+        while cur != start:
+            if cur not in nxt:
+                return None
+            loop.append(cur)
+            cur = nxt.pop(cur)
+        if len(loop) < 3:
+            return None
+        loops.append(loop)
+    p0, p1, p2 = tris_pts[0]
+    normal = _cross(_sub(p1, p0), _sub(p2, p0))
+    length = math.sqrt(_dot(normal, normal))
+    normal = (normal[0] / length, normal[1] / length, normal[2] / length)
+    areas = [_loop_area_along(loop, normal) for loop in loops]
+    outer = [i for i, ar in enumerate(areas) if ar > 0.0]
+    if len(outer) != 1:
+        return None
+    want = 0.0
+    for a, b, c in tris_pts:
+        cr = _cross(_sub(b, a), _sub(c, a))
+        want += 0.5 * math.sqrt(_dot(cr, cr))
+    if abs(sum(areas) - want) > 1e-6 * want + 1e-9:
+        return None
+    outer_loop = loops[outer[0]]
+    holes = [loop for i, loop in enumerate(loops) if i != outer[0]]
+    if _writer_plane_check(outer_loop) != "ok":
+        return None
+    if any(_writer_plane_check(h) != "ok" for h in holes):
+        return None
+    return outer_loop, holes
+
+
+def _merge_coplanar_triangles(items):
+    """Joins triangles back into the faces they were cut from.
+
+    ``items`` are ``(pts, uvs, spec, blocked)`` per face, in order.
+    Triangles that share an edge (with no third face on it), lie in one
+    plane, face the same way, carry the same material and, when it's
+    textured, one continuous texture mapping, become one face, holes
+    included: the importer brings a SketchUp face in as triangles, and
+    written back one by one they showed every triangulation edge in
+    SketchUp. ``blocked`` holds a face's edges that are SketchUp edges (as
+    point pairs; ``None`` for a mesh the importer didn't mark): no merge
+    crosses one, so two SketchUp faces side by side stay two. Other faces
+    pass through. Returns ``[(face, spec)]`` with ``face`` a
+    :class:`_SkpFace`."""
+    def spec_key(spec):
+        return (spec[0], spec[5]) if spec else None
+
+    def textured(spec):
+        return bool(spec) and spec[4] is not None
+
+    n = len(items)
+    tri_ids = [i for i, item in enumerate(items) if len(item[0]) == 3]
+    normals, edge_faces = {}, {}
+    for i in tri_ids:
+        a, b, c = items[i][0]
+        nrm = _cross(_sub(b, a), _sub(c, a))
+        ln = math.sqrt(_dot(nrm, nrm))
+        if ln <= 0.0:
+            continue
+        normals[i] = (nrm[0] / ln, nrm[1] / ln, nrm[2] / ln)
+        for k in range(3):
+            key = frozenset((tuple(items[i][0][k]), tuple(items[i][0][(k + 1) % 3])))
+            edge_faces.setdefault(key, []).append(i)
+
+    out = [None] * n
+    group_of = {}
+    for i, (pts, uvs, spec, _blocked) in enumerate(items):
+        if i in group_of:
+            continue
+        pins = _uv_pins(pts, uvs) if textured(spec) else None
+        if i not in normals:
+            out[i] = (_SkpFace(pts, uv=pins), spec)
+            continue
+        # Grow a group from this triangle across shared edges.
+        seed_n = normals[i]
+        seed_pt = pts[0]
+        uv_at = _uv_affine(pins) if pins else None
+        need_uv = textured(spec) and uvs is not None
+        group = [i]
+        group_of[i] = i
+        lo = [min(p[k] for p in pts) for k in range(3)]
+        hi = [max(p[k] for p in pts) for k in range(3)]
+        queue = [i]
+        while queue:
+            t = queue.pop()
+            tp = items[t][0]
+            for k in range(3):
+                key = frozenset((tuple(tp[k]), tuple(tp[(k + 1) % 3])))
+                sharing = edge_faces.get(key, ())
+                if len(sharing) != 2:
+                    continue
+                u = sharing[0] if sharing[1] == t else sharing[1]
+                if (items[t][3] is not None and key in items[t][3]) or (
+                    items[u][3] is not None and key in items[u][3]
+                ):
+                    continue
+                if u in group_of or spec_key(items[u][2]) != spec_key(spec):
+                    continue
+                if _dot(normals[u], seed_n) < 1.0 - 1e-8:
+                    continue
+                up = items[u][0]
+                span = max(max(hi[j], *(p[j] for p in up)) - min(lo[j], *(p[j] for p in up)) for j in range(3))
+                tol = 0.4e-6 * max(span, 1.0)
+                if any(abs(_dot(_sub(p, seed_pt), seed_n)) > tol for p in up):
+                    continue
+                if need_uv:
+                    u_uvs = items[u][1]
+                    if uv_at is None or u_uvs is None:
+                        continue
+                    ok = True
+                    for p, (uu, vv) in zip(up, u_uvs):
+                        eu, ev = uv_at(p)
+                        if abs(eu - uu) > 1e-4 * max(1.0, abs(uu)) or abs(ev - vv) > 1e-4 * max(1.0, abs(vv)):
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                group_of[u] = i
+                group.append(u)
+                queue.append(u)
+                for j in range(3):
+                    lo[j] = min(lo[j], *(p[j] for p in up))
+                    hi[j] = max(hi[j], *(p[j] for p in up))
+        parts = [
+            _SkpFace(items[t][0], uv=_uv_pins(items[t][0], items[t][1]) if textured(spec) else None)
+            for t in group
+        ]
+        if len(group) == 1:
+            out[i] = (parts[0], spec)
+            continue
+        merged = _merge_triangle_group([[tuple(p) for p in items[t][0]] for t in sorted(group)])
+        if merged is None:
+            for t, part in zip(group, parts):
+                out[t] = (part, spec)
+            continue
+        outer, holes = merged
+        out[i] = (_SkpFace(outer, holes=holes, uv=pins, parts=parts), spec)
+    return [face for face in out if face is not None]
+
+
+def _polys_to_faces(local_polys, specs, to_point):
+    """Turns a mesh's local polygons into ``([(face, spec)], skipped)``:
+    points through ``to_point`` (to inches, in the frame they're written
+    in), faces the writer would reject split (#45), and triangles joined back
+    into whole faces (see :func:`_merge_coplanar_triangles`)."""
+    num_specs = len(specs)
+    items = []
+    skipped = 0
+    for cos, mat_index, tris, uvs, back_uvs, real_edges in local_polys:
+        pts = [to_point(co) for co in cos]
+        if _polygon_area_sq(pts) == 0.0:
+            skipped += 1
+            continue
+        pieces = _writable_pieces(pts, tris)
+        if not pieces:
+            skipped += 1
+            continue
+        spec = specs[mat_index] if 0 <= mat_index < num_specs else None
+        tex = spec[4] if spec else None
+        corner_uvs = None
+        if tex is not None:
+            corner_uvs = back_uvs if (tex.back and back_uvs is not None) else uvs
+        for idx in pieces:
+            blocked = None
+            if real_edges is not None:
+                blocked = {
+                    frozenset((pts[idx[j - 1]], pts[idx[j]]))
+                    for j in range(len(idx))
+                    if frozenset((idx[j - 1], idx[j])) in real_edges
+                }
+            items.append((
+                [pts[k] for k in idx],
+                [corner_uvs[k] for k in idx] if corner_uvs is not None else None,
+                spec,
+                blocked,
+            ))
+    return _merge_coplanar_triangles(items), skipped
 
 
 def _is_planar(mesh, polygon):
@@ -450,10 +768,42 @@ def _recolored_import_slot_rgba_opacity(mat):
     return None
 
 
+def _material_texture(mat, prefer_back=False):
+    """The image ``mat``'s surface shows, when its Base Color reads an Image
+    Texture node directly, as a :data:`_TextureRef`; ``None`` for a solid
+    colour, a recoloured (colorized) texture, or any other node setup, which
+    export as one colour instead. An imported material whose viewport colour
+    was changed by hand exports that colour, as before."""
+    init = mat.get("openskp_initial_diffuse")
+    if init is not None and len(init) == 4:
+        if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(mat.diffuse_color, init)):
+            return None
+    nt = _surface_node_tree(mat, prefer_back=prefer_back)
+    if nt is None:
+        return None
+    bsdf = nt.nodes.get("Principled BSDF") or next(
+        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
+    )
+    if bsdf is None or "Base Color" not in bsdf.inputs or not bsdf.inputs["Base Color"].is_linked:
+        return None
+    src = bsdf.inputs["Base Color"].links[0].from_node
+    if src.type != "TEX_IMAGE" or src.image is None:
+        return None
+    if tuple(src.image.size) == (0, 0) and src.image.packed_file is None and not src.image.filepath:
+        return None
+    return _TextureRef(src.image.name, bool(prefer_back))
+
+
 def _material_spec(mat, all_material_names=None):
-    """Returns ``(dedup_key, skp_name, rgba, opacity)`` for a Blender Material,
-    or ``None`` when unpainted (including untouched ``import_skp`` unnamed
-    fallback slots ``openskp_material_N``, while exporting them if recoloured)."""
+    """Returns ``(dedup_key, skp_name, rgba, opacity, texture, on_back)`` for a
+    Blender Material, or ``None`` when unpainted (including untouched
+    ``import_skp`` unnamed fallback slots ``openskp_material_N``, while
+    exporting them if recoloured). ``texture`` is a :data:`_TextureRef` for an
+    image-textured material (``rgba`` is then its average colour, the
+    fallback when the image can't be read), else ``None``. ``on_back`` is
+    ``True`` for an imported ``unpainted | Back`` material: the polygon's
+    front is SketchUp's unpainted side, so the paint goes on the face's back,
+    where it was."""
     if mat is None:
         return None
     if all_material_names is None:
@@ -470,7 +820,7 @@ def _material_spec(mat, all_material_names=None):
                 if recol is None:
                     return None
                 rgba, opacity = recol
-                return (f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity)
+                return (f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity, None, False)
             prefer_back = front_unpainted and not back_unpainted
             skp_name = back_name if prefer_back else front_name
         elif _UNPAINTED_SLOT_RE.match(base):
@@ -478,26 +828,133 @@ def _material_spec(mat, all_material_names=None):
             if recol is None:
                 return None
             rgba, opacity = recol
-            return (f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity)
+            return (f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None, False)
         else:
             skp_name = base
         rgba, opacity = _material_rgba_opacity(mat, prefer_back=prefer_back)
-        return (f"skp:{skp_name}:{rgba}:{opacity}", skp_name, rgba, opacity)
+        tex = _material_texture(mat, prefer_back=prefer_back)
+        tex_key = f":{tex.image_name}" if tex else ""
+        return (f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, tex, prefer_back)
     rgba, opacity = _material_rgba_opacity(mat)
-    return (mat.name, mat.name, rgba, opacity)
+    return (mat.name, mat.name, rgba, opacity, _material_texture(mat), False)
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+def _is_writer_image(data) -> bool:
+    """Whether openskp's writer stores ``data`` as is (PNG, JPEG or TIFF)."""
+    return bool(data) and (
+        data.startswith(_PNG_MAGIC) or data[:3] == b"\xff\xd8\xff" or data[:4] in (b"II*\x00", b"MM\x00*")
+    )
+
+
+def _encode_png(image):
+    """``image``'s pixels as 8-bit RGBA PNG bytes, or ``None`` when Blender
+    can't give them (for images stored in a format the writer can't take)."""
+    try:
+        import numpy as np
+
+        w, h = image.size
+        ch = image.channels
+        if not w or not h or ch < 1:
+            return None
+        px = np.empty(w * h * ch, dtype=np.float32)
+        image.pixels.foreach_get(px)
+        px = px.reshape(h, w, ch)
+        if ch >= 3:
+            rgb = px[:, :, :3]
+        else:
+            rgb = np.repeat(px[:, :, :1], 3, axis=2)
+        alpha = px[:, :, 3:4] if ch >= 4 else (px[:, :, 1:2] if ch == 2 else np.ones((h, w, 1), np.float32))
+        rgb = np.clip(rgb, 0.0, 1.0)
+        if image.is_float:
+            rgb = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(rgb, 1 / 2.4) - 0.055)
+        rgba = np.concatenate([rgb, np.clip(alpha, 0.0, 1.0)], axis=2)
+        rows = (rgba * 255.0 + 0.5).astype(np.uint8)[::-1]  # Blender stores the bottom row first
+        raw = b"".join(b"\x00" + row.tobytes() for row in rows)
+
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+        return _PNG_MAGIC + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _image_bytes(image):
+    """The bytes to store for ``image`` in the .skp: its packed or on-disk
+    file when that's PNG, JPEG or TIFF, else its pixels encoded as PNG.
+    ``None`` when neither can be read."""
+    data = None
+    try:
+        if image.packed_file is not None:
+            data = bytes(image.packed_file.data)
+        elif image.source == "FILE" and image.filepath:
+            path = bpy.path.abspath(image.filepath, library=image.library)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    data = f.read()
+    except Exception:  # noqa: BLE001
+        data = None
+    if _is_writer_image(data):
+        return data
+    return _encode_png(image)
+
+
+_BACK_UV_LAYER = "UVMap_back"
+
+# Written by import_skp on every mesh it builds: True on the edges that are
+# edges in SketchUp, False on the ones its triangulation added.
+_SKETCHUP_EDGE_ATTRIBUTE = "sketchup_edge"
+
+
+def _corner_uv_reader(layer, num_loops):
+    """``uv(loop_index) -> (u, v)`` for a UV layer, read in one go."""
+    if layer is None or num_loops == 0:
+        return None
+    flat = [0.0] * (2 * num_loops)
+    layer.data.foreach_get("uv", flat)
+    return lambda li: (flat[2 * li], flat[2 * li + 1])
 
 
 def _build_local_mesh_polys(mesh):
-    """Extracts local-space polygons ``([Vector, ...], material_index, tris)``
-    once for a ``bpy.types.Mesh``, triangulating only genuinely non-planar
-    faces. ``tris`` holds a whole polygon's own Blender triangles as index
-    triples into its points (``None`` for a triangle), for when the writer
-    turns out to reject the polygon in its final coordinates (#45)."""
+    """Extracts local-space polygons ``([Vector, ...], material_index, tris,
+    uvs, back_uvs, real_edges)`` once for a ``bpy.types.Mesh``, triangulating
+    only genuinely non-planar faces. ``tris`` holds a whole polygon's own
+    Blender triangles as index triples into its points (``None`` for a
+    triangle), for when the writer turns out to reject the polygon in its
+    final coordinates (#45). ``uvs`` are the corners' UVs in the layer that
+    renders (``None`` without one), ``back_uvs`` the same in ``UVMap_back``.
+    ``real_edges`` holds the corner pairs ``frozenset((i, j))`` whose edge is
+    a SketchUp edge, for meshes import_skp marked (``None`` otherwise)."""
     polys = []
     verts = mesh.vertices
     needs_triangulation = {
         poly.index for poly in mesh.polygons if not _is_planar(mesh, poly)
     }
+    num_loops = len(mesh.loops)
+    front_layer = next((layer for layer in mesh.uv_layers if layer.active_render), None) or mesh.uv_layers.active
+    back_layer = mesh.uv_layers.get(_BACK_UV_LAYER)
+    if back_layer is not None and front_layer is not None and back_layer.name == front_layer.name:
+        back_layer = None
+    front_uv = _corner_uv_reader(front_layer, num_loops)
+    back_uv = _corner_uv_reader(back_layer, num_loops)
+
+    marked = None
+    attr = mesh.attributes.get(_SKETCHUP_EDGE_ATTRIBUTE)
+    if attr is not None and attr.domain == "EDGE" and attr.data_type == "BOOLEAN" and len(mesh.edges):
+        flags = [False] * len(mesh.edges)
+        attr.data.foreach_get("value", flags)
+        marked = {frozenset(e.vertices) for e, flag in zip(mesh.edges, flags) if flag}
+
+    def real_corner_pairs(vids):
+        if marked is None:
+            return None
+        n = len(vids)
+        return {
+            frozenset(((k - 1) % n, k)) for k in range(n) if frozenset((vids[k - 1], vids[k])) in marked
+        }
 
     tris_by_poly = {}
     if any(poly.loop_total > 3 for poly in mesh.polygons):
@@ -515,14 +972,19 @@ def _build_local_mesh_polys(mesh):
             continue
         cos = [verts[vi].co.copy() for vi in poly.vertices]
         tris = tuple(tris_by_poly[poly.index]) if len(cos) > 3 and poly.index in tris_by_poly else None
-        polys.append((cos, poly.material_index, tris))
+        loops = range(poly.loop_start, poly.loop_start + poly.loop_total)
+        uvs = [front_uv(li) for li in loops] if front_uv else None
+        back_uvs = [back_uv(li) for li in loops] if back_uv else None
+        polys.append((cos, poly.material_index, tris, uvs, back_uvs, real_corner_pairs(list(poly.vertices))))
 
     if needs_triangulation:
         for tri in mesh.loop_triangles:
             if tri.polygon_index not in needs_triangulation:
                 continue
             cos = [verts[vi].co.copy() for vi in tri.vertices]
-            polys.append((cos, tri.material_index, None))
+            uvs = [front_uv(li) for li in tri.loops] if front_uv else None
+            back_uvs = [back_uv(li) for li in tri.loops] if back_uv else None
+            polys.append((cos, tri.material_index, None, uvs, back_uvs, real_corner_pairs(list(tri.vertices))))
 
     return polys, 0
 
@@ -589,20 +1051,8 @@ def _extract_mesh_faces(
 
     resolve_mat = mat_spec_fn if mat_spec_fn is not None else _material_spec
     specs = [resolve_mat(m) for m in mats]
-    num_specs = len(specs)
-
-    faces = []
-    for cos, mat_index, tris in local_polys:
-        pts = [_world_point(transform, co) for co in cos]
-        if _polygon_area_sq(pts) == 0.0:
-            stats["faces_skipped"] += 1
-            continue
-        pieces = _writable_pieces(pts, tris)
-        if not pieces:
-            stats["faces_skipped"] += 1
-            continue
-        spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-        faces.extend((piece, spec) for piece in pieces)
+    faces, skipped = _polys_to_faces(local_polys, specs, lambda co: _world_point(transform, co))
+    stats["faces_skipped"] += skipped
     return faces
 
 
@@ -714,7 +1164,11 @@ def _faces_approx_equal(faces_a, faces_b, pos_tol_in=2e-3) -> bool:
         pts_b, spec_b, lay_b = fb
         if len(pts_a) != len(pts_b):
             return False
-        if (spec_a[0] if spec_a else None) != (spec_b[0] if spec_b else None):
+        if len(getattr(pts_a, "holes", ())) != len(getattr(pts_b, "holes", ())):
+            return False
+        if (getattr(pts_a, "uv", None) is None) != (getattr(pts_b, "uv", None) is None):
+            return False
+        if ((spec_a[0], spec_a[5]) if spec_a else None) != ((spec_b[0], spec_b[5]) if spec_b else None):
             return False
         if (lay_a or "") != (lay_b or ""):
             return False
@@ -733,7 +1187,15 @@ def _faces_exact_key(faces):
     the same coordinates, and a tolerance in the mesh's own frame would swallow an
     edit that a scaled placement makes visible (0.0015 in at 100x is 0.15 in)."""
     return tuple(
-        (tuple(pts), spec[0] if spec else None, layer or "") for pts, spec, layer in faces
+        (
+            tuple(pts),
+            tuple(tuple(h) for h in getattr(pts, "holes", ())),
+            tuple(getattr(pts, "uv", None) or ()),
+            spec[0] if spec else None,
+            spec[5] if spec else None,
+            layer or "",
+        )
+        for pts, spec, layer in faces
     )
 
 
@@ -1145,24 +1607,12 @@ def export_skp(filepath, context):
         return specs, specs_key
 
     def _local_polys_to_inch_faces(local_polys, specs, face_layer=None):
-        num_specs = len(specs)
-        faces = []
-        skipped = 0
-        for cos, mat_index, tris in local_polys:
-            pts = [
-                (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)
-                for co in cos
-            ]
-            if _polygon_area_sq(pts) == 0.0:
-                skipped += 1
-                continue
-            pieces = _writable_pieces(pts, tris)
-            if not pieces:
-                skipped += 1
-                continue
-            spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-            faces.extend((piece, spec, face_layer) for piece in pieces)
-        return faces, skipped
+        faces, skipped = _polys_to_faces(
+            local_polys,
+            specs,
+            lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES),
+        )
+        return [(face, spec, face_layer) for face, spec in faces], skipped
 
     def extract_own_mesh_faces_cached(ch, own_face_layer):
         specs, specs_key = _object_unmodified_specs(ch)
@@ -1747,10 +2197,29 @@ def export_skp(filepath, context):
     material_handle_by_key = {}
     used_mat_names = set()
 
+    textured_keys = set()
+    image_bytes_cache = {}
+
+    # A texture's applied size (inches per tile) comes from the first face
+    # that positions it, so painting it on new faces in SketchUp matches.
+    tile_size_by_key = {}
+    for faces in [definitions[dk]["faces"] for dk in ordered_defs] + [root_faces, hidden_root_faces]:
+        for face, spec, _lname in faces:
+            if spec and spec[4] is not None and spec[0] not in tile_size_by_key and getattr(face, "uv", None):
+                size = _tile_size_from_pins(face.uv)
+                if size:
+                    tile_size_by_key[spec[0]] = size
+
+    def texture_bytes(image_name):
+        if image_name not in image_bytes_cache:
+            image = bpy.data.images.get(image_name)
+            image_bytes_cache[image_name] = _image_bytes(image) if image is not None else None
+        return image_bytes_cache[image_name]
+
     def ensure_material(spec):
         if spec is None:
             return None
-        mkey, mname, rgba, opacity = spec
+        mkey, mname, rgba, opacity, tex, _on_back = spec
         if mkey not in material_handle_by_key:
             unique_mname = mname or "Material"
             if unique_mname in used_mat_names:
@@ -1759,7 +2228,20 @@ def export_skp(filepath, context):
                     idx += 1
                 unique_mname = f"{unique_mname}_{idx}"
             used_mat_names.add(unique_mname)
-            material_handle_by_key[mkey] = builder.add_material(unique_mname, rgba, opacity=opacity)
+            handle = None
+            data = texture_bytes(tex.image_name) if tex is not None else None
+            if data:
+                size = tile_size_by_key.get(mkey) or (None, None)
+                try:
+                    handle = builder.add_texture_material_bytes(
+                        unique_mname, data, applied_width=size[0], applied_height=size[1], opacity=opacity
+                    )
+                    textured_keys.add(mkey)
+                except Exception:  # noqa: BLE001
+                    handle = None
+            if handle is None:
+                handle = builder.add_material(unique_mname, rgba, opacity=opacity)
+            material_handle_by_key[mkey] = handle
         return material_handle_by_key[mkey]
 
     for dk in ordered_defs:
@@ -1767,6 +2249,38 @@ def export_skp(filepath, context):
             ensure_material(spec)
     for _pts, spec, _layer_name in root_faces + hidden_root_faces:
         ensure_material(spec)
+
+    def write_face(target, face, spec, layer, hidden=False):
+        """Writes ``face``; when the writer refuses it, the faces it was
+        merged from, so a merge never costs geometry."""
+        mkey = spec[0] if spec else None
+        on_back = bool(spec) and spec[5]
+        handle = material_handle_by_key.get(mkey) if spec else None
+        uv = getattr(face, "uv", None) if mkey in textured_keys else None
+        try:
+            target.add_face(
+                list(face),
+                material=None if on_back else handle,
+                back_material=handle if on_back else None,
+                layer=layer,
+                hidden=hidden,
+                front_uv=None if on_back else uv,
+                back_uv=uv if on_back else None,
+                holes=[list(h) for h in getattr(face, "holes", ())],
+            )
+            stats["faces_written"] += 1
+            return
+        except Exception:  # noqa: BLE001
+            pass
+        parts = getattr(face, "parts", ())
+        if parts:
+            for part in parts:
+                write_face(target, part, spec, layer, hidden)
+            return
+        if uv is not None:
+            write_face(target, _SkpFace(face), spec, layer, hidden)
+            return
+        stats["faces_skipped"] += 1
 
     layer_handle_by_name = {}
 
@@ -1791,16 +2305,8 @@ def export_skp(filepath, context):
     for dk in ordered_defs:
         dinfo = definitions[dk]
         with builder.add_component_definition(dinfo["name"]) as comp:
-            for pts, spec, lname in dinfo["faces"]:
-                try:
-                    comp.add_face(
-                        pts,
-                        material=material_handle_by_key.get(spec[0]) if spec else None,
-                        layer=layer_handle_by_name.get(lname) if lname else None,
-                    )
-                    stats["faces_written"] += 1
-                except Exception:
-                    stats["faces_skipped"] += 1
+            for face, spec, lname in dinfo["faces"]:
+                write_face(comp, face, spec, layer_handle_by_name.get(lname) if lname else None)
             for child_key, inst_name, m3, tr, lname, hidden in dinfo["children"]:
                 comp.add_instance(
                     def_handles[child_key],
@@ -1815,17 +2321,8 @@ def export_skp(filepath, context):
         stats["definitions_written"] += 1
 
     for faces, hidden in ((root_faces, False), (hidden_root_faces, True)):
-        for pts, spec, lname in faces:
-            try:
-                builder.add_face(
-                    pts,
-                    layer=layer_handle_by_name.get(lname) if lname else None,
-                    material=material_handle_by_key.get(spec[0]) if spec else None,
-                    hidden=hidden,
-                )
-                stats["faces_written"] += 1
-            except Exception:
-                stats["faces_skipped"] += 1
+        for face, spec, lname in faces:
+            write_face(builder, face, spec, layer_handle_by_name.get(lname) if lname else None, hidden)
 
     for dk, inst_name, m3, tr, lname, hidden in root_instances:
         builder.add_instance(
