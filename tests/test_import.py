@@ -871,8 +871,11 @@ def check_partial_read_warning_is_reported():
     import tempfile
 
     import openskp
+    from openskp import instanced_scene
 
-    orig_build = openskp.SkpFile.build_instanced_scene
+    # import_skp builds its scene with instanced_scene.build_instanced_scene
+    # (keeping the raw parse), so that is the step these stubs replace.
+    orig_build = instanced_scene.build_instanced_scene
     root_logger = logging.getLogger()
     saved_root_level = root_logger.level
     try:
@@ -880,8 +883,8 @@ def check_partial_read_warning_is_reported():
         # silenced to ERROR, on a file that also produces a GIF texture warning:
         # partial-read warning is still captured and placed first in stats["warnings"].
         @functools.wraps(orig_build)
-        def build_with_legacy_warning(self, *args, **kwargs):
-            scene = orig_build(self, *args, **kwargs)
+        def build_with_legacy_warning(*args, **kwargs):
+            scene = orig_build(*args, **kwargs)
             logging.getLogger("openskp.legacy").warning(
                 "Classic .skp root entity list stopped early after 4 entities "
                 "(6 unread): this file was read only in part"
@@ -889,7 +892,7 @@ def check_partial_read_warning_is_reported():
             return scene
 
         root_logger.setLevel(logging.ERROR)
-        openskp.SkpFile.build_instanced_scene = build_with_legacy_warning
+        instanced_scene.build_instanced_scene = build_with_legacy_warning
         stats = import_skp.import_skp(os.path.join(FIXTURES_DIR, "texture_gif_2021.skp"))
         assert stats["unread_root_entities"] == 6, stats
         assert len(stats["warnings"]) >= 2, stats["warnings"]
@@ -898,18 +901,18 @@ def check_partial_read_warning_is_reported():
 
         # 2. Attribute-only signal (hasattr(scene, "unread_root_entities")).
         @functools.wraps(orig_build)
-        def build_with_scene_attr(self, *args, **kwargs):
-            scene = orig_build(self, *args, **kwargs)
+        def build_with_scene_attr(*args, **kwargs):
+            scene = orig_build(*args, **kwargs)
             scene.unread_root_entities = 4
             return scene
 
-        openskp.SkpFile.build_instanced_scene = build_with_scene_attr
+        instanced_scene.build_instanced_scene = build_with_scene_attr
         stats = import_skp.import_skp(os.path.join(FIXTURES_DIR, "SU_File.skp"))
         assert stats["unread_root_entities"] == 4, stats
         assert len(stats["warnings"]) == 1 and "read only in part" in stats["warnings"][0], stats
 
         # 3. End-to-end check on a truncated classic .skp file (openskp#552).
-        openskp.SkpFile.build_instanced_scene = orig_build
+        instanced_scene.build_instanced_scene = orig_build
         root_logger.setLevel(saved_root_level)
         builder = openskp.create()
         builder.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
@@ -928,7 +931,7 @@ def check_partial_read_warning_is_reported():
             assert stats["unread_root_entities"] > 0, stats
             assert stats["warnings"] and "read only in part" in stats["warnings"][0], stats
     finally:
-        openskp.SkpFile.build_instanced_scene = orig_build
+        instanced_scene.build_instanced_scene = orig_build
         root_logger.setLevel(saved_root_level)
     print("partial-read warning: captured, ordered first, unread count recorded - OK")
 
@@ -937,22 +940,23 @@ def check_a_skipped_texture_is_reported_by_the_import():
     """When openskp leaves out a texture (original_textures=False), the import
     surfaces openskp's warning to the user (blender-openskp#17)."""
     import functools
-    import openskp
 
-    orig_build = openskp.SkpFile.build_instanced_scene
+    from openskp import instanced_scene
+
+    orig_build = instanced_scene.build_instanced_scene
     try:
         @functools.wraps(orig_build)
-        def build_without_original_textures(self, *args, **kwargs):
+        def build_without_original_textures(*args, **kwargs):
             kwargs.pop("original_textures", None)
-            return orig_build(self, *args, original_textures=False, **kwargs)
+            return orig_build(*args, original_textures=False, **kwargs)
 
-        openskp.SkpFile.build_instanced_scene = build_without_original_textures
+        instanced_scene.build_instanced_scene = build_without_original_textures
         stats = import_skp.import_skp(os.path.join(FIXTURES_DIR, "texture_tiff_2021.skp"))
         assert stats["textures_loaded"] == 0
         assert len(stats["warnings"]) == 1, stats["warnings"]
         assert "Tex_TIF" in stats["warnings"][0] and "TIFF" in stats["warnings"][0], stats["warnings"]
     finally:
-        openskp.SkpFile.build_instanced_scene = orig_build
+        instanced_scene.build_instanced_scene = orig_build
     print("a TIFF texture: skipped, and the import reports it - OK")
 
 
@@ -1340,12 +1344,14 @@ def check_cameraless_page_is_skipped():
 
     path = os.path.join(FIXTURES_DIR, "two_scenes_2021.skp")
     expected_pages = openskp.SkpFile.open(path).parse().pages
-    orig_build = openskp.SkpFile.build_instanced_scene
+    from openskp import instanced_scene
+
+    orig_build = instanced_scene.build_instanced_scene
     orig_parse = openskp.SkpFile.parse
     parse_calls = 0
 
-    def build_with_pages(self, *args, **kwargs):
-        scene = orig_build(self, *args, **kwargs)
+    def build_with_pages(*args, **kwargs):
+        scene = orig_build(*args, **kwargs)
         scene.pages = expected_pages
         return scene
 
@@ -1354,14 +1360,14 @@ def check_cameraless_page_is_skipped():
         parse_calls += 1
         return orig_parse(self, *args, **kwargs)
 
-    openskp.SkpFile.build_instanced_scene = build_with_pages
+    instanced_scene.build_instanced_scene = build_with_pages
     openskp.SkpFile.parse = count_parse
     try:
         before = set(bpy.data.objects)
         stats = import_skp.import_skp(path)
         created_cams = [o for o in (set(bpy.data.objects) - before) if o.type == "CAMERA"]
     finally:
-        openskp.SkpFile.build_instanced_scene = orig_build
+        instanced_scene.build_instanced_scene = orig_build
         openskp.SkpFile.parse = orig_parse
 
     assert parse_calls == 0, f"expected 0 parse() calls, got {parse_calls}"

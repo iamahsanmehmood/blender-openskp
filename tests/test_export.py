@@ -389,10 +389,10 @@ def _reachable_orig_defs(model):
     }
 
 
-def _assert_same_vertices(pts_a, pts_b, tol=1e-3, label=""):
+def _assert_same_vertices(pts_a, pts_b, tol=1e-3, label="", both_ways=True):
     """Verifies every 3D point in ``pts_a`` lies within ``tol`` inches of a
-    point in ``pts_b`` and vice versa (immune to half-ULP rounding boundaries
-    from Blender's float32 matrix_world)."""
+    point in ``pts_b`` and, with ``both_ways``, vice versa (immune to half-ULP
+    rounding boundaries from Blender's float32 matrix_world)."""
     def max_min_dist(src, dst):
         # Sort by X for fast narrow-window search
         dst_sorted = sorted(dst)
@@ -416,7 +416,7 @@ def _assert_same_vertices(pts_a, pts_b, tol=1e-3, label=""):
         return worst, worst_pt
 
     d_ab, pt_ab = max_min_dist(pts_a, pts_b)
-    d_ba, pt_ba = max_min_dist(pts_b, pts_a)
+    d_ba, pt_ba = max_min_dist(pts_b, pts_a) if both_ways else (0.0, None)
     assert d_ab <= tol and d_ba <= tol, (
         f"{label}: vertex mismatch max_dist=({d_ab:.6f} at {pt_ab}, {d_ba:.6f} at {pt_ba})"
     )
@@ -662,11 +662,19 @@ def test_nested_component_round_trip():
             ) else 0.0
             rt_sig = _model_world_face_signature(rt, min_area_sq_in=min_sliver)
             dg_sig = _model_world_face_signature(dg_m, min_area_sq_in=min_sliver)
-            assert rt_sig[0] == dg_sig[0], (sample_name, rt_sig[0], dg_sig[0])
+            orig_sig = _model_world_face_signature(orig, min_area_sq_in=min_sliver)
+            # The oracle writes every Blender triangle as a face; the export joins
+            # them back into the faces the SketchUp file had.
+            print(f"  faces: export {rt_sig[0]}, oracle {dg_sig[0]}, original {orig_sig[0]}")
+            assert rt_sig[0] <= dg_sig[0], (sample_name, rt_sig[0], dg_sig[0])
             assert abs(rt_sig[1] - dg_sig[1]) <= 1e-4 * max(1.0, dg_sig[1]), (
                 sample_name, rt_sig[1], dg_sig[1]
             )
-            _assert_same_vertices(rt_sig[2], dg_sig[2], tol=5e-3, label=sample_name)
+            # Every corner Blender shows is exported, and every exported corner is
+            # one the SketchUp file has (a face joined back together keeps corners
+            # that only the oracle's dropped slivers touched).
+            _assert_same_vertices(dg_sig[2], rt_sig[2], tol=5e-3, label=sample_name, both_ways=False)
+            _assert_same_vertices(rt_sig[2], orig_sig[2], tol=5e-3, label=sample_name, both_ways=False)
             print(
                 f"test_nested_component_round_trip({sample_name}): OK "
                 f"({len(rt_defs)} defs, {len(rt_root_insts)} root instances, {rt_sig[0]} world faces)"
@@ -706,7 +714,9 @@ def test_blender_edge_cases_and_review_regressions():
         dg_m = openskp.SkpFile.open(dg_file).parse()
         got = _model_world_face_signature(skp_model)
         want = _model_world_face_signature(dg_m)
-        assert got[0] == want[0], f"{tag}: face count {got[0]} != depsgraph {want[0]}"
+        # The oracle writes every Blender polygon as a face, so imported
+        # triangles the export joins back into whole faces count once each.
+        assert got[0] <= want[0], f"{tag}: face count {got[0]} > depsgraph {want[0]}"
         assert abs(got[1] - want[1]) <= 1e-4 * max(1.0, want[1]), f"{tag}: area {got[1]} != {want[1]}"
         _assert_same_vertices(got[2], want[2], tol=2e-3, label=tag)
 
@@ -1035,7 +1045,9 @@ def test_review_round2_regressions():
         dg_m = openskp.SkpFile.open(dg_file).parse()
         got = _model_world_face_signature(skp_model)
         want = _model_world_face_signature(dg_m)
-        assert got[0] == want[0], f"{tag}: face count {got[0]} != depsgraph {want[0]}"
+        # The oracle writes every Blender polygon as a face, so imported
+        # triangles the export joins back into whole faces count once each.
+        assert got[0] <= want[0], f"{tag}: face count {got[0]} > depsgraph {want[0]}"
         assert abs(got[1] - want[1]) <= 1e-4 * max(1.0, want[1]), f"{tag}: area {got[1]} != {want[1]}"
         _assert_same_vertices(got[2], want[2], tol=tol, label=tag)
 
@@ -1109,7 +1121,7 @@ def test_review_round2_regressions():
         m_1c = openskp.SkpFile.open(p_r2_1c).parse()
         assert_matches_depsgraph(m_1c, tmp, "1c_excluded_nested")
 
-        # --- R2.1d: nested_components_2021.skp with "Brackets" hidden -> 22 world faces ---
+        # --- R2.1d: nested_components_2021.skp with "Brackets" hidden -> 11 world faces ---
         _reset_clean_scene()
         fixtures_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
         nested_fixture = os.path.join(fixtures_dir, "nested_components_2021.skp")
@@ -1123,7 +1135,7 @@ def test_review_round2_regressions():
         export_skp.export_skp(p_r2_1d, bpy.context)
         m_1d = openskp.SkpFile.open(p_r2_1d).parse()
         sig_1d = _model_world_face_signature(m_1d)
-        assert sig_1d[0] == 22, sig_1d  # 6 Assembly + 2 * 8 Bolt faces = 22!
+        assert sig_1d[0] == 11, sig_1d  # 3 Assembly + 2 * 4 Bolt faces, as in SketchUp
         assert_matches_depsgraph(m_1d, tmp, "1d_nested_brackets_hidden")
 
         # --- R2.2 & R2.3: 600 Frames x 2 Bolts (.1000+) & 2,000 Frames x 4 Bolts O(N) speed ---
@@ -1352,7 +1364,9 @@ def test_linked_duplicates_export_round_trip():
         dg_m = openskp.SkpFile.open(dg_file).parse()
         got = _model_world_face_signature(skp_model)
         want = _model_world_face_signature(dg_m)
-        assert got[0] == want[0], f"{tag}: face count {got[0]} != depsgraph {want[0]}"
+        # The oracle writes every Blender polygon as a face, so imported
+        # triangles the export joins back into whole faces count once each.
+        assert got[0] <= want[0], f"{tag}: face count {got[0]} > depsgraph {want[0]}"
         assert abs(got[1] - want[1]) <= 1e-4 * max(1.0, want[1]), f"{tag}: area {got[1]} != {want[1]}"
         _assert_same_vertices(got[2], want[2], tol=tol, label=tag)
         return want
@@ -1483,7 +1497,7 @@ def test_linked_duplicates_export_round_trip():
         assert got_nested_reimp[0] == want_nested_sig[0]
         _assert_same_vertices(got_nested_reimp[2], want_nested_sig[2], tol=2e-3, label="nested_reimported")
 
-        # Hiding "Brackets" tag on linked_duplicates=True import keeps visible Bolts below it (22 world faces)
+        # Hiding "Brackets" tag on linked_duplicates=True import keeps visible Bolts below it (11 world faces)
         _reset_clean_scene()
         import_skp.import_skp(nested_fixture, bpy.context, keep_hierarchy=True, linked_duplicates=True)
         lc_brackets = find_layer_coll(bpy.context.view_layer.layer_collection, "Brackets")
@@ -1494,7 +1508,7 @@ def test_linked_duplicates_export_round_trip():
         export_skp.export_skp(nested_hid_out, bpy.context)
         m_nhid = openskp.SkpFile.open(nested_hid_out).parse()
         sig_nhid = _model_world_face_signature(m_nhid)
-        assert sig_nhid[0] == 22, sig_nhid
+        assert sig_nhid[0] == 11, sig_nhid
         assert_matches_depsgraph(m_nhid, tmp, "nested_brackets_hidden")
 
         # --- 3. Instance-inherited paint round-trip (inherited_paint_2021.skp: 4 visible placements + 1 hidden) ---
@@ -1600,8 +1614,12 @@ def test_linked_duplicates_export_round_trip():
                 _depsgraph_export_scene_to_skp(dg_fx, bpy.context)
                 sig_dg = _model_world_face_signature(openskp.SkpFile.open(dg_fx).parse(), min_area_sq_in=1e-3)
                 sig_on_ns = _model_world_face_signature(m_fx_on, min_area_sq_in=1e-3)
-                assert sig_on_ns[0] == sig_dg[0], (fx_name, sig_on_ns[0], sig_dg[0])
-                _assert_same_vertices(sig_on_ns[2], sig_dg[2], tol=5e-3, label=f"grp_{fx_name}")
+                assert sig_on_ns[0] <= sig_dg[0], (fx_name, sig_on_ns[0], sig_dg[0])
+                # Every corner Blender shows is exported, and every exported corner
+                # is one the SketchUp file has (see test_nested_component_round_trip).
+                sig_src = _model_world_face_signature(openskp.SkpFile.open(fx_p).parse(), min_area_sq_in=1e-3)
+                _assert_same_vertices(sig_dg[2], sig_on_ns[2], tol=5e-3, label=f"grp_{fx_name}", both_ways=False)
+                _assert_same_vertices(sig_on_ns[2], sig_src[2], tol=5e-3, label=f"grp_src_{fx_name}", both_ways=False)
             else:
                 assert_matches_depsgraph(m_fx_on, tmp, f"grp_{fx_name}")
 
@@ -1659,7 +1677,8 @@ def test_linked_duplicates_export_round_trip():
         # Bolt (1) + untouched Bracket (1) + edited Bracket#1 (1) + untouched Frame (1) + edited Frame#1 (1) = 5
         assert st_ed["definitions_written"] == 5, st_ed
         m_ed = openskp.SkpFile.open(edited_nested_out).parse()
-        assert len(m_ed.root.faces) == 2 and len(m_ed.root.instances) == 2, (len(m_ed.root.faces), len(m_ed.root.instances))
+        # The root's one quad comes back as one face, not its two triangles.
+        assert len(m_ed.root.faces) == 1 and len(m_ed.root.instances) == 2, (len(m_ed.root.faces), len(m_ed.root.instances))
         assert_matches_depsgraph(m_ed, tmp, "nested_moved_deleted")
 
         # 5b. Single-user copy + Object-level material slot on leaf linked duplicates
@@ -1727,7 +1746,7 @@ def test_linked_duplicates_export_round_trip():
         bev_defs = {d_id: d for d_id, d in m_bev.definitions.items() if d is not m_bev.root}
         assert len(bev_defs) == 2
         face_counts = sorted(len(d.faces) for d in bev_defs.values())
-        assert face_counts[0] == 12 and face_counts[1] > 12, face_counts  # 12 imported tris vs beveled faces
+        assert face_counts[0] == 6 and face_counts[1] > 6, face_counts  # the imported box's 6 faces vs beveled faces
 
         # 5d. Speed & single-extraction check: 300 assemblies of 1,500 own faces
         import time
@@ -1998,7 +2017,7 @@ def test_export_reads_shader_node_group_colours_and_textures():
     """Verifies ``export_skp`` reads colours, alpha, and replaced texture images
     from the per-material ``ShaderNodeGroup`` layout (#41) — including edited
     named groups, recoloured ``openskp_material_0`` fallback groups, and swapped
-    texture images inside a group."""
+    texture images inside a group (written as the new image)."""
     import tempfile
     import openskp
 
@@ -2069,12 +2088,158 @@ def test_export_reads_shader_node_group_colours_and_textures():
         mats = {m.name: m for m in parsed.materials}
         assert tuple(mats["WallPaint"].color[:3]) == violet_rgb, mats["WallPaint"].color
         assert abs(mats["WallPaint"].transparency - 0.65) < 1e-2, mats["WallPaint"].transparency
-        assert all(abs(a - b) <= 1 for a, b in zip(mats["BannerTex"].color[:3], (20, 170, 180))), mats["BannerTex"].color
+        # The swapped-in image itself is exported, at the tile size the face shows it.
+        banner = mats["BannerTex"].texture
+        assert banner is not None and banner.data == mini_png((20, 170, 180)), banner
+        assert abs(banner.width - 10.0) < 1e-3 and abs(banner.height - 10.0) < 1e-3, (banner.width, banner.height)
         unp_exported = next(m for name, m in mats.items() if name.startswith("openskp_material_"))
         assert tuple(unp_exported.color[:3]) == amber_rgb, unp_exported.color
 
     _reset_clean_scene()
     print("test_export_reads_shader_node_group_colours_and_textures: OK")
+
+
+def test_export_joins_triangles_and_writes_textures():
+    """The importer brings each SketchUp face in as triangles. Export must
+    write every SketchUp face back whole: a wall with a window stays one face
+    with a hole, an L-shaped face stays one face, and two faces side by side
+    with the same paint stay two (the line between them is a SketchUp edge).
+    A textured face must carry its image and its texture position, so the
+    file reads back with the same UVs. Plain Blender triangles that lie flat
+    against each other with one material are joined too; a different
+    material keeps them apart."""
+    import struct
+    import tempfile
+    import zlib
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def mini_png():
+        # 2x2, a different colour per pixel, so a flipped or turned image differs.
+        rows = [bytes((200, 40, 40, 40, 200, 40)), bytes((40, 40, 200, 220, 220, 40))]
+        raw = b"".join(b"\x00" + r for r in rows)
+
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def brick_uvs():
+        """Each Brick-painted corner's UVs, by its position in the mesh (read
+        from UVMap_back where the polygon's back side is the Brick one)."""
+        out = {}
+        for o in bpy.context.scene.objects:
+            if o.type != "MESH" or not o.data.uv_layers:
+                continue
+            me = o.data
+            for poly in me.polygons:
+                mat = me.materials[poly.material_index] if me.materials else None
+                if mat is None or "Brick" not in mat.name:
+                    continue
+                on_back = mat.name.split(" | ")[0] != "Brick"
+                uvl = me.uv_layers.get("UVMap_back") if on_back else me.uv_layers[0]
+                assert uvl is not None, (mat.name, [layer.name for layer in me.uv_layers])
+                for li in poly.loop_indices:
+                    co = me.vertices[me.loops[li].vertex_index].co
+                    key = tuple(round(c, 4) for c in co)
+                    out.setdefault(key, set()).add(tuple(round(x, 4) for x in uvl.data[li].uv))
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        png_bytes = mini_png()
+        tex_png = os.path.join(tmp, "brick.png")
+        with open(tex_png, "wb") as f:
+            f.write(png_bytes)
+
+        src = os.path.join(tmp, "joins_src.skp")
+        b = openskp.create()
+        brick = b.add_texture_material("Brick", tex_png, applied_width=24.0, applied_height=12.0)
+        paint = b.add_material("Paint", (200, 60, 40, 255))
+        # A wall with a window, its texture turned a quarter and shifted:
+        # U runs up the wall (24 in a tile), V along it (12 in a tile).
+        b.add_face(
+            [(0, 0, 0), (120, 0, 0), (120, 0, 96), (0, 0, 96)],
+            material=brick,
+            holes=[[(30, 0, 30), (60, 0, 30), (60, 0, 60), (30, 0, 60)]],
+            front_uv=[((0, 0, 0), (0.25, 0.5)), ((120, 0, 0), (0.25, 10.5)), ((0, 0, 96), (4.25, 0.5))],
+        )
+        b.add_face([(0, -50, 0), (40, -50, 0), (40, -10, 0), (0, -10, 0)], material=paint)
+        b.add_face([(40, -50, 0), (80, -50, 0), (80, -10, 0), (40, -10, 0)], material=paint)
+        b.add_face(
+            [(100, -50, 0), (160, -50, 0), (160, -30, 0), (120, -30, 0), (120, -10, 0), (100, -10, 0)],
+            material=paint,
+        )
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        _reset_clean_scene()
+        import_skp.import_skp(src, bpy.context, keep_hierarchy=False)
+        bpy.context.view_layer.update()
+        want_uvs = brick_uvs()
+        assert want_uvs, "the import has no textured corners to compare"
+        # Import marks which mesh edges are SketchUp's: some are, the triangulation's aren't.
+        flags = []
+        for o in bpy.context.scene.objects:
+            attr = o.data.attributes.get("sketchup_edge") if o.type == "MESH" else None
+            if attr is not None:
+                flags += [d.value for d in attr.data]
+        assert any(flags) and not all(flags), flags
+
+        out = os.path.join(tmp, "joins_out.skp")
+        st = export_skp.export_skp(out, bpy.context)
+        assert st["faces_skipped"] == 0, st
+        m = openskp.SkpFile.open(out).parse()
+        faces = list(m.root.faces.values())
+        assert len(faces) == 4, f"expected the 4 SketchUp faces, got {len(faces)}"
+        assert sorted(len(f.loops) for f in faces) == [1, 1, 1, 2], [len(f.loops) for f in faces]
+        assert sorted(len(f.loops[0]) for f in faces) == [4, 4, 4, 6], [len(f.loops[0]) for f in faces]
+        holed = next(f for f in faces if len(f.loops) == 2)
+        assert len(holed.loops[1]) == 4, holed.loops
+
+        mats = {mt.name: mt for mt in m.materials}
+        tex = mats["Brick"].texture
+        assert tex is not None and tex.data == png_bytes, tex
+        assert abs(tex.width - 24.0) < 1e-3 and abs(tex.height - 12.0) < 1e-3, (tex.width, tex.height)
+        assert mats["Paint"].texture is None
+
+        # Read back, the textured corners carry the UVs they were exported with.
+        _reset_clean_scene()
+        import_skp.import_skp(out, bpy.context, keep_hierarchy=False)
+        bpy.context.view_layer.update()
+        got_uvs = brick_uvs()
+        assert got_uvs == want_uvs, (got_uvs, want_uvs)
+
+        # Plain Blender triangles: a 2 x 1 strip cut into 4 triangles of one
+        # material joins into one face; 2 triangles of two materials stay 2.
+        _reset_clean_scene()
+        mat_a = bpy.data.materials.new("Plain A")
+        mat_b = bpy.data.materials.new("Plain B")
+        mat_a.diffuse_color = (0.8, 0.2, 0.2, 1.0)
+        mat_b.diffuse_color = (0.2, 0.2, 0.8, 1.0)
+        verts = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0),
+                 (0, 3, 0), (1, 3, 0), (1, 4, 0), (0, 4, 0)]
+        tris = [(0, 1, 4), (0, 4, 3), (1, 2, 5), (1, 5, 4), (6, 7, 8), (6, 8, 9)]
+        me = bpy.data.meshes.new("Strip")
+        me.from_pydata(verts, [], tris)
+        me.materials.append(mat_a)
+        me.materials.append(mat_b)
+        me.polygons.foreach_set("material_index", [0, 0, 0, 0, 0, 1])
+        me.update()
+        strip = bpy.data.objects.new("Strip", me)
+        bpy.context.scene.collection.objects.link(strip)
+        bpy.context.view_layer.update()
+        out2 = os.path.join(tmp, "strip.skp")
+        st2 = export_skp.export_skp(out2, bpy.context)
+        assert st2["faces_skipped"] == 0, st2
+        m2 = openskp.SkpFile.open(out2).parse()
+        loops = sorted(len(f.loops[0]) for f in m2.root.faces.values())
+        assert loops == [3, 3, 6], loops
+
+    _reset_clean_scene()
+    print("test_export_joins_triangles_and_writes_textures: OK")
 
 
 if __name__ == "__main__":
@@ -2091,3 +2256,4 @@ if __name__ == "__main__":
     test_small_edit_in_scaled_linked_group_is_kept()
     test_faces_the_writer_rejects_are_split_not_dropped()
     test_export_reads_shader_node_group_colours_and_textures()
+    test_export_joins_triangles_and_writes_textures()
