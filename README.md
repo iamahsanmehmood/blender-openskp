@@ -16,6 +16,11 @@ Everything it needs is bundled, so it works offline right after you install it.
 - **Export** meshes, collection instances and materials to a `.skp` file that
   opens in SketchUp 2017 and later.
 
+![The same garden studio model in SketchUp 2025 and rendered in Blender after importing it with this add-on](docs/images/import.png)
+
+<sub>SketchUp 2025 and Blender 4.5 with add-on 0.8.0. The model is
+[`docs/samples/garden_studio.skp`](docs/samples/garden_studio.skp), so you can try it yourself.</sub>
+
 ## Contents
 
 - [Featured](#featured)
@@ -136,6 +141,8 @@ into any copy and all of them update. An Empty is added only where a
 component contains other components or groups, so **Select → Select Grouped →
 Children** picks all of its parts.
 
+![The deck board component, placed 40 times in SketchUp, in the Blender Outliner as one source mesh and 40 collection instances; tags become collections](docs/images/structure.png)
+
 With **Keep SketchUp Hierarchy**, every placement also carries its
 definition name (`sketchup_definition`) and SketchUp GUID (`sketchup_guid`) as
 custom properties.
@@ -154,6 +161,8 @@ Blender materials on the faces use these groups:
 To recolour a SketchUp material everywhere, open the group (select its node in
 the Shader Editor and press **Tab**) and change the colour or image inside.
 Every face that uses it changes, and export writes the new colour.
+
+![The Cedar cladding material in SketchUp, and in Blender as one shared node group in the Shader Editor with its texture packed into the .blend](docs/images/materials.png)
 
 A few details:
 
@@ -184,6 +193,8 @@ A few details:
 - **Scenes** become cameras in a `Scenes` collection, named after the scene
   tabs. Scenes that don't save a camera position (tag-only or shadow-only
   scenes) are skipped.
+
+  ![Two SketchUp scenes, Garden and Plan, next to the Blender cameras they became](docs/images/scenes.png)
 - **Annotations** (with **Import Annotations** on): texts become text objects
   at their label points; each linear dimension becomes a line with its
   measured length (or custom text) in metres, with witness lines when it has
@@ -192,6 +203,8 @@ A few details:
   skipped and counted in the report.
 
 ## Exporting
+
+![A Blender scene exported to .skp and opened in SketchUp 2025: before 0.8.0 faces were triangles with flat colours; now SketchUp's own faces and real textures](docs/images/export.png)
 
 - **What is exported:** the selected objects, or every visible object when
   nothing exportable is selected. Groups and components imported hidden
