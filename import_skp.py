@@ -2565,7 +2565,6 @@ def _import_skp(
             raw_parsed = getattr(skp, "_parsed", None)
         if preserve_quads:
             _attach_qft_diagonals(skp, scene, parsed_model=annot_model)
-
         pages = scene.pages or []
         if import_annotations:
             try:
