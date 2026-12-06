@@ -116,6 +116,7 @@ import time
 
 import bpy
 import mathutils
+import mathutils.kdtree
 
 _INCH_TO_M = 0.0254
 
@@ -987,6 +988,31 @@ def _build_mesh_datablock(
 
     mesh.update()
     _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices))
+    diags = getattr(resource, "_qft_diagonals", ())
+    if diags and len(mesh.vertices) > 0:
+        import bmesh
+
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        kd = mathutils.kdtree.KDTree(len(bm.verts))
+        for i, v in enumerate(bm.verts):
+            kd.insert(v.co, i)
+        kd.balance()
+        to_dissolve = []
+        for p1, p2 in diags:
+            v1_hits = [idx for _, idx, _ in kd.find_range(p1, 1e-4)]
+            v2_set = {idx for _, idx, _ in kd.find_range(p2, 1e-4)}
+            for i1 in v1_hits:
+                for edge in bm.verts[i1].link_edges:
+                    if edge.other_vert(bm.verts[i1]).index in v2_set:
+                        to_dissolve.append(edge)
+        if to_dissolve:
+            bmesh.ops.dissolve_edges(bm, edges=list(set(to_dissolve)), use_verts=False)
+            bm.to_mesh(mesh)
+            mesh.update()
+        bm.free()
     return mesh
 
 
@@ -2420,6 +2446,59 @@ def import_skp(*args, **kwargs):
         _EDGE_SOURCE["defs"] = None
         _EDGE_SOURCE["cache"] = {}
 
+def _attach_qft_diagonals(skp, scene, parsed_model=None):
+    if not getattr(scene, "mesh_resources", None):
+        return
+    model = parsed_model if parsed_model is not None else skp.parse()
+    defs = model.definitions
+    def_items = defs.items() if isinstance(defs, dict) else ((d.id, d) for d in defs)
+
+    diags_by_def = {}
+    for def_id, defn in def_items:
+        verts = getattr(defn, "vertices", None) or {}
+        edges = getattr(defn, "edges", None) or {}
+        faces = getattr(defn, "faces", None) or ()
+        if not edges:
+            continue
+
+        def _pt(v_id, _verts=verts):
+            v = _verts[v_id]
+            pos = getattr(v, "position", v)
+            return (
+                pos[0] * 0.0254,
+                pos[2] * 0.0254,
+                -pos[1] * 0.0254,
+            )
+
+        qft_diags = []
+        real_edges = set()
+        edge_iter = edges.values() if isinstance(edges, dict) else edges
+        for edge in edge_iter:
+            if edge.v1_id in verts and edge.v2_id in verts:
+                p1 = _pt(edge.v1_id)
+                p2 = _pt(edge.v2_id)
+                if edge.soft and edge.smooth and not getattr(edge, "casts_shadows", True):
+                    qft_diags.append((p1, p2))
+                else:
+                    real_edges.add(frozenset((p1, p2)))
+
+        face_iter = faces.values() if isinstance(faces, dict) else faces
+        for face in face_iter:
+            outer_ids = getattr(face, "outer_loop_vertex_ids", None)
+            if outer_ids and len(outer_ids) == 4 and all(v in verts for v in outer_ids):
+                pts = [_pt(v) for v in outer_ids]
+                for a, b in ((pts[0], pts[2]), (pts[1], pts[3])):
+                    if frozenset((a, b)) not in real_edges:
+                        qft_diags.append((a, b))
+
+        if qft_diags:
+            diags_by_def[def_id] = tuple(qft_diags)
+
+    for resource in scene.mesh_resources:
+        diags = diags_by_def.get(resource.definition_id)
+        if diags:
+            resource._qft_diagonals = diags
+
 
 def _import_skp(
     filepath,
@@ -2428,6 +2507,7 @@ def _import_skp(
     import_annotations=False,
     linked_duplicates=False,
     unpainted_faces="style",
+    preserve_quads=False,
 ):
     """Imports a .skp file into the current (or given) Blender context's
     scene, returning a stats dict. ``keep_hierarchy`` keeps SketchUp's
@@ -2474,6 +2554,9 @@ def _import_skp(
         else:
             scene = skp.build_instanced_scene(**options)
             raw_parsed = getattr(skp, "_parsed", None)
+        if preserve_quads:
+            _attach_qft_diagonals(skp, scene, parsed_model=annot_model)
+
         pages = scene.pages or []
         if import_annotations:
             try:
