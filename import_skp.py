@@ -116,7 +116,6 @@ import time
 
 import bpy
 import mathutils
-import mathutils.kdtree
 
 _INCH_TO_M = 0.0254
 
