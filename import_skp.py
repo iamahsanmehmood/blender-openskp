@@ -170,7 +170,7 @@ _UNLOADABLE_TEXTURES = {"image/gif": "GIF"}
 
 # The parsed file's definitions while an import runs, so each mesh can mark
 # which of its edges are real SketchUp edges (see _sketchup_edge_keys).
-_EDGE_SOURCE = {"defs": None, "cache": {}}
+_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False}
 
 # Boolean edge attribute: True on mesh edges that are edges in SketchUp, False
 # on the ones triangulation added. The exporter joins triangles back into one
@@ -189,15 +189,17 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
         return None
     key = (definition_id, bool(zup_vertices))
     cache = _EDGE_SOURCE["cache"]
-    if key in cache:
+    diag_cache = _EDGE_SOURCE["diag_cache"]
+    want_diags = _EDGE_SOURCE["preserve_quads"]
+    if key in cache and (not want_diags or key in diag_cache):
         return cache[key]
     d = defs.get(definition_id)
     builder = d.get("builder") if isinstance(d, dict) else None
     if builder is None:
         cache[key] = None
+        diag_cache[key] = None
         return None
     from array import array
-
     from openskp._face_groups import reconstruct_loop_vertices
 
     f32 = array("f", [0.0, 0.0, 0.0])
@@ -215,16 +217,44 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
         return p
 
     keys = set()
+    diag_keys = set() if want_diags else None
     try:
         for face in builder.faces.values():
-            for loop in face.get("loops") or ():
+            loops = face.get("loops") or ()
+            for loop in loops:
                 ids = [vid for vid in reconstruct_loop_vertices(loop, builder.edges) if vid in builder.vertices]
                 for i in range(len(ids)):
                     keys.add(frozenset((pos(ids[i - 1]), pos(ids[i]))))
+            if want_diags and len(loops) == 1:
+                ids = [vid for vid in reconstruct_loop_vertices(loops[0], builder.edges) if vid in builder.vertices]
+                if len(ids) == 4:
+                    for a, b in ((pos(ids[0]), pos(ids[2])), (pos(ids[1]), pos(ids[3]))):
+                        pair = frozenset((a, b))
+                        if pair not in keys:
+                            diag_keys.add(pair)
+        if want_diags:
+            edge_flags = getattr(builder, "edge_flags", None) or {}
+            for eid, (v1, v2) in builder.edges.items():
+                if v1 in builder.vertices and v2 in builder.vertices:
+                    flags = edge_flags.get(eid, 0x02)
+                    # QFT diagonals: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
+                    if (flags & 0x1A) == 0x18:
+                        diag_keys.add(frozenset((pos(v1), pos(v2))))
     except Exception:  # noqa: BLE001
         keys = None
+        diag_keys = None
     cache[key] = keys
+    if want_diags:
+        diag_cache[key] = diag_keys
     return keys
+
+
+def _quad_diagonal_keys(definition_id, zup_vertices):
+    """Diagonal edge keys to dissolve when Preserve Quads is enabled."""
+    if not _EDGE_SOURCE["preserve_quads"]:
+        return None
+    _sketchup_edge_keys(definition_id, zup_vertices)
+    return _EDGE_SOURCE["diag_cache"].get((definition_id, bool(zup_vertices)))
 
 
 def _mark_sketchup_edges(mesh, out_verts, edge_keys):
@@ -987,7 +1017,7 @@ def _build_mesh_datablock(
 
     mesh.update()
     _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices))
-    diag_keys = getattr(resource, "_qft_diagonals", None)
+    diag_keys = _quad_diagonal_keys(resource.definition_id, zup_vertices)
     if diag_keys and mesh.edges:
         import bmesh
 
@@ -997,13 +1027,15 @@ def _build_mesh_datablock(
         bm.edges.ensure_lookup_table()
         to_dissolve = []
         for e in bm.edges:
-            p0 = out_verts[e.verts[0].index]
-            p1 = out_verts[e.verts[1].index]
-            if not zup_vertices:
-                p0 = (p0[0], -p0[2], p0[1])
-                p1 = (p1[0], -p1[2], p1[1])
-            if frozenset((p0, p1)) in diag_keys:
-                to_dissolve.append(e)
+            if (
+                len(e.link_faces) == 2
+                and len(e.link_faces[0].verts) == 3
+                and len(e.link_faces[1].verts) == 3
+                and e.link_faces[0].material_index == e.link_faces[1].material_index
+            ):
+                pair = frozenset((out_verts[e.verts[0].index], out_verts[e.verts[1].index]))
+                if pair in diag_keys:
+                    to_dissolve.append(e)
         if to_dissolve:
             bmesh.ops.dissolve_edges(bm, edges=to_dissolve, use_verts=False)
             bm.to_mesh(mesh)
@@ -2441,72 +2473,8 @@ def import_skp(*args, **kwargs):
     finally:
         _EDGE_SOURCE["defs"] = None
         _EDGE_SOURCE["cache"] = {}
-
-def _attach_qft_diagonals(skp, scene, parsed_model=None):
-    if not getattr(scene, "mesh_resources", None):
-        return
-    from array import array
-
-    model = parsed_model if parsed_model is not None else skp.parse()
-    defs = model.definitions
-    def_items = defs.items() if isinstance(defs, dict) else ((d.id, d) for d in defs)
-    f32 = array("f", [0.0, 0.0, 0.0])
-
-    diags_by_def = {}
-    for def_id, defn in def_items:
-        verts = getattr(defn, "vertices", None) or {}
-        edges = getattr(defn, "edges", None) or {}
-        faces = getattr(defn, "faces", None) or ()
-        if not edges:
-            continue
-
-        pos_cache = {}
-
-        def _pt(v_id, _verts=verts, _cache=pos_cache):
-            p = _cache.get(v_id)
-            if p is None:
-                v = _verts[v_id]
-                f32[0] = v.x * _INCH_TO_M
-                f32[1] = v.z * _INCH_TO_M
-                f32[2] = -v.y * _INCH_TO_M
-                x, y, z = f32
-                p = _cache[v_id] = (x, -z, y)
-            return p
-
-        qft_keys = set()
-        real_edges = set()
-        edge_iter = edges.values() if isinstance(edges, dict) else edges
-        for edge in edge_iter:
-            if edge.v1_id in verts and edge.v2_id in verts:
-                pair = frozenset((_pt(edge.v1_id), _pt(edge.v2_id)))
-                if edge.soft and edge.smooth and not getattr(edge, "casts_shadows", True):
-                    qft_keys.add(pair)
-                else:
-                    real_edges.add(pair)
-
-        face_iter = faces.values() if isinstance(faces, dict) else faces
-        for face in face_iter:
-            loops = getattr(face, "loops", None) or ()
-            if len(loops) == 1 and len(loops[0]) == 4:
-                v_ids = []
-                for e_id, ori in loops[0]:
-                    edge = edges.get(e_id) if isinstance(edges, dict) else None
-                    if edge is not None:
-                        v_ids.append(edge.v1_id if ori > 0 else edge.v2_id)
-                if len(v_ids) == 4 and all(v in verts for v in v_ids):
-                    pts = [_pt(v) for v in v_ids]
-                    for a, b in ((pts[0], pts[2]), (pts[1], pts[3])):
-                        pair = frozenset((a, b))
-                        if pair not in real_edges:
-                            qft_keys.add(pair)
-
-        if qft_keys:
-            diags_by_def[def_id] = qft_keys
-
-    for resource in scene.mesh_resources:
-        diags = diags_by_def.get(resource.definition_id)
-        if diags:
-            resource._qft_diagonals = diags
+        _EDGE_SOURCE["diag_cache"] = {}
+        _EDGE_SOURCE["preserve_quads"] = False
 
 
 def _import_skp(
@@ -2563,8 +2531,6 @@ def _import_skp(
         else:
             scene = skp.build_instanced_scene(**options)
             raw_parsed = getattr(skp, "_parsed", None)
-        if preserve_quads:
-            _attach_qft_diagonals(skp, scene, parsed_model=annot_model)
         pages = scene.pages or []
         if import_annotations:
             try:
@@ -2588,6 +2554,8 @@ def _import_skp(
 
     _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
     _EDGE_SOURCE["cache"] = {}
+    _EDGE_SOURCE["diag_cache"] = {}
+    _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
     resources_by_id = {r.id: r for r in scene.mesh_resources}
     collection_cache = {}
     curve_resources_by_id = {r.id: r for r in getattr(scene, "curve_resources", None) or []}
