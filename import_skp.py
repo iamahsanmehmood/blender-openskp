@@ -2467,19 +2467,12 @@ def check_bundled_libraries():
 
 
 def import_skp(*args, **kwargs):
-    """See :func:`_import_skp`."""
-    try:
-        return _import_skp(*args, **kwargs)
     finally:
-        versions = raw_parsed.get("version") if isinstance(raw_parsed, dict) else None
-        has_shadow_flags = any(
-            int(v.split(".", 1)[0]) >= 21 for v in (versions or ()) if v and v.split(".", 1)[0].isdigit()
-        )
-        _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
+        _EDGE_SOURCE["defs"] = None
         _EDGE_SOURCE["cache"] = {}
         _EDGE_SOURCE["diag_cache"] = {}
-        _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
-        _EDGE_SOURCE["has_shadow_flags"] = has_shadow_flags
+        _EDGE_SOURCE["preserve_quads"] = False
+        _EDGE_SOURCE["has_shadow_flags"] = False
 
 
 def _import_skp(
@@ -2557,10 +2550,16 @@ def _import_skp(
         print(f"openskp: warning: {message}")
     print(f"openskp: parsed in {time.time() - t0:.1f}s, building objects...")
 
+    versions = raw_parsed.get("version") if isinstance(raw_parsed, dict) else None
+    has_shadow_flags = any(
+        int(v.split(".", 1)[0]) >= 21 for v in (versions or ()) if v and v.split(".", 1)[0].isdigit()
+    )
     _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
     _EDGE_SOURCE["cache"] = {}
     _EDGE_SOURCE["diag_cache"] = {}
     _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
+    _EDGE_SOURCE["has_shadow_flags"] = has_shadow_flags
+
     resources_by_id = {r.id: r for r in scene.mesh_resources}
     collection_cache = {}
     curve_resources_by_id = {r.id: r for r in getattr(scene, "curve_resources", None) or []}
