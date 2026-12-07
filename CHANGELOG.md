@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(import): add **Preserve Quads** option (`preserve_quads`, off by default) to reconstruct quads from QuadFace Tools diagonals and planar 4-sided SketchUp faces when both triangles share a material (#61)
+
 ## [0.8.0] - 2026-12-05
 
 - fix(export): write each SketchUp face back whole, holes included, instead of the triangles import cut it into, which showed every triangulation line in SketchUp; import marks SketchUp's own edges (`sketchup_edge` edge attribute) so faces side by side stay apart, and flat same-material triangles of other meshes are joined too
