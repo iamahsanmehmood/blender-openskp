@@ -2553,10 +2553,9 @@ def _import_skp(
         print(f"openskp: warning: {message}")
     print(f"openskp: parsed in {time.time() - t0:.1f}s, building objects...")
 
-    versions = raw_parsed.get("version") if isinstance(raw_parsed, dict) else None
-    has_shadow_flags = any(
-        int(v.split(".", 1)[0]) >= 21 for v in (versions or ()) if v and v.split(".", 1)[0].isdigit()
-    )
+    version_str = str(raw_parsed.get("version") or "").strip("{}") if isinstance(raw_parsed, dict) else ""
+    major = version_str.split(".", 1)[0]
+    has_shadow_flags = major.isdigit() and int(major) >= 21
     _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
     _EDGE_SOURCE["cache"] = {}
     _EDGE_SOURCE["diag_cache"] = {}
