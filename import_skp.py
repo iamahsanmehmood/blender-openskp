@@ -2467,6 +2467,9 @@ def check_bundled_libraries():
 
 
 def import_skp(*args, **kwargs):
+    """See :func:`_import_skp`."""
+    try:
+        return _import_skp(*args, **kwargs)
     finally:
         _EDGE_SOURCE["defs"] = None
         _EDGE_SOURCE["cache"] = {}
