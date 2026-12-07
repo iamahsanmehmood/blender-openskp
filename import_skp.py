@@ -170,7 +170,7 @@ _UNLOADABLE_TEXTURES = {"image/gif": "GIF"}
 
 # The parsed file's definitions while an import runs, so each mesh can mark
 # which of its edges are real SketchUp edges (see _sketchup_edge_keys).
-_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False}
+_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False, "has_shadow_flags": False}
 
 # Boolean edge attribute: True on mesh edges that are edges in SketchUp, False
 # on the ones triangulation added. The exporter joins triangles back into one
@@ -232,12 +232,12 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
                         pair = frozenset((a, b))
                         if pair not in keys:
                             diag_keys.add(pair)
-        if want_diags:
+        if want_diags and _EDGE_SOURCE["has_shadow_flags"]:
             edge_flags = getattr(builder, "edge_flags", None) or {}
             for eid, (v1, v2) in builder.edges.items():
                 if v1 in builder.vertices and v2 in builder.vertices:
                     flags = edge_flags.get(eid, 0x02)
-                    # QFT diagonals: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
+                    # VFF edge_flags: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
                     if (flags & 0x1A) == 0x18:
                         diag_keys.add(frozenset((pos(v1), pos(v2))))
     except Exception:  # noqa: BLE001
@@ -2471,10 +2471,15 @@ def import_skp(*args, **kwargs):
     try:
         return _import_skp(*args, **kwargs)
     finally:
-        _EDGE_SOURCE["defs"] = None
+        versions = raw_parsed.get("version") if isinstance(raw_parsed, dict) else None
+        has_shadow_flags = any(
+            int(v.split(".", 1)[0]) >= 21 for v in (versions or ()) if v and v.split(".", 1)[0].isdigit()
+        )
+        _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
         _EDGE_SOURCE["cache"] = {}
         _EDGE_SOURCE["diag_cache"] = {}
-        _EDGE_SOURCE["preserve_quads"] = False
+        _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
+        _EDGE_SOURCE["has_shadow_flags"] = has_shadow_flags
 
 
 def _import_skp(
