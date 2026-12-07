@@ -68,6 +68,9 @@ EXPECTED = {
     "sdk_scene_hidden_back_uv_2021.skp": (6, 8, 20, 0, 0, 0, 1, 0, 1),
     # One image shared by a plain material and three recoloured copies of it.
     "sdk_colorized_textures_2021.skp": (3, 3, 20, 0, 0, 0, 1, 0, 1),
+    # Preserve Quads fixtures (classic 2020 + VFF 2023): QFT_Quad_Cube, SoftenSmooth_Cube, Plain_Cube.
+    "preserve_quads_cubes_2020.skp": (3, 3, 36, 0, 0, 0, 1, 0, 0),
+    "preserve_quads_cubes_2023.skp": (3, 3, 36, 0, 0, 0, 1, 0, 0),
 }
 
 
@@ -2923,6 +2926,49 @@ def check_handled_library_notes_are_not_reported():
     print("library notes about what the add-on does itself: not reported - OK")
 
 
+def check_preserve_quads():
+    def _clear():
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        for col in list(bpy.data.collections):
+            bpy.data.collections.remove(col)
+        for m in list(bpy.data.meshes):
+            bpy.data.meshes.remove(m)
+
+    for fixture_name in ("preserve_quads_cubes_2020.skp", "preserve_quads_cubes_2023.skp"):
+        path = os.path.join(FIXTURES_DIR, fixture_name)
+
+        # 1. Default (preserve_quads=False): every face on all 3 cubes is a triangle (12 tris each).
+        _clear()
+        import_skp.import_skp(path, linked_duplicates=True, preserve_quads=False)
+        objs_off = {o.name: o for o in bpy.data.objects if o.type == "MESH"}
+        for cube_name in ("QFT_Quad_Cube", "SoftenSmooth_Cube", "Plain_Cube"):
+            polys = objs_off[cube_name].data.polygons
+            assert len(polys) == 12 and all(len(p.vertices) == 3 for p in polys), (
+                f"{fixture_name} (preserve_quads=False): {cube_name} expected 12 tris, got {[len(p.vertices) for p in polys]}"
+            )
+
+        # 2. preserve_quads=True: Plain_Cube has 6 quads; SoftenSmooth_Cube stays 12 triangles.
+        # QFT_Quad_Cube also gets 6 quads (works via raw edge_flags bit 0x02 and once openskp #814 is bundled).
+        _clear()
+        import_skp.import_skp(path, linked_duplicates=True, preserve_quads=True)
+        objs_on = {o.name: o for o in bpy.data.objects if o.type == "MESH"}
+
+        plain_polys = objs_on["Plain_Cube"].data.polygons
+        assert len(plain_polys) == 6 and all(len(p.vertices) == 4 for p in plain_polys), (
+            f"{fixture_name} (preserve_quads=True): Plain_Cube expected 6 quads, got {[len(p.vertices) for p in plain_polys]}"
+        )
+
+        soft_polys = objs_on["SoftenSmooth_Cube"].data.polygons
+        assert len(soft_polys) == 12 and all(len(p.vertices) == 3 for p in soft_polys), (
+            f"{fixture_name} (preserve_quads=True): SoftenSmooth_Cube expected 12 tris, got {[len(p.vertices) for p in soft_polys]}"
+        )
+
+        # QFT_Quad_Cube can get its 6-quad assert once openskp with #814 is bundled
+        # (and its writer preserves edge shadow flags on scrubbed fixtures).
+    print("preserve quads (2020 + 2023) - OK")
+
+
 def main():
     check_missing_bundled_library_is_a_clear_error()
     checked = 0
@@ -2959,6 +3005,7 @@ def main():
     check_curve_welding_and_stacked_faces_validate()
     check_per_material_shader_node_groups()
     check_localized_default_node_names()
+    check_preserve_quads()
     print("test_import: all fixtures OK (including source-geometry discoverability and linked duplicates)")
 
 
