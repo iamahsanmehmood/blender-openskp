@@ -104,6 +104,7 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 | **Components as Linked Duplicates** | Off | Imports each component's parts as mesh objects that share one mesh (like **Alt+D** copies), placed directly in the scene. Off: components come in as collection instances (see [below](#components-and-where-to-edit-them)). |
 | **Import Annotations** | Off | Imports SketchUp texts and linear dimensions as Blender text objects and lines, in an `Annotations` collection under each tag. |
 | **Unpainted Faces** | Style Colours | How faces with no paint are coloured. **Style Colours**: the SketchUp style's front and back face colours. **Tag Colour**: each placement's tag colour, on both sides. |
+| **Preserve Quads** | Off | Reconstructs quads from QuadFace Tools diagonals (soft, smooth, cast shadows off) and planar 4-sided faces when both triangles share the same material. |
 
 ## What carries over
 
