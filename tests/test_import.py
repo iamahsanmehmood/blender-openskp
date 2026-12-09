@@ -2964,8 +2964,12 @@ def check_preserve_quads():
             f"{fixture_name} (preserve_quads=True): SoftenSmooth_Cube expected 12 tris, got {[len(p.vertices) for p in soft_polys]}"
         )
 
-        # QFT_Quad_Cube can get its 6-quad assert once openskp with #814 is bundled
-        # (and its writer preserves edge shadow flags on scrubbed fixtures).
+        qft_polys = objs_on["QFT_Quad_Cube"].data.polygons
+        if fixture_name == "preserve_quads_cubes_2023.skp":
+            assert len(qft_polys) == 6 and all(len(p.vertices) == 4 for p in qft_polys), (
+                f"{fixture_name} (preserve_quads=True): QFT_Quad_Cube expected 6 quads, got {[len(p.vertices) for p in qft_polys]}"
+            )
+        # Classic <=2020 QFT_Quad_Cube can get its 6-quad assert once openskp sets 0x02 in legacy edge_flags and is bundled.
     print("preserve quads (2020 + 2023) - OK")
 
 
