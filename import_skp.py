@@ -219,27 +219,30 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
     keys = set()
     diag_keys = set() if want_diags else None
     try:
-        for face in builder.faces.values():
-            loops = face.get("loops") or ()
-            for loop in loops:
+        faces = list(builder.faces.values())
+        for face in faces:
+            for loop in face.get("loops") or ():
                 ids = [vid for vid in reconstruct_loop_vertices(loop, builder.edges) if vid in builder.vertices]
                 for i in range(len(ids)):
                     keys.add(frozenset((pos(ids[i - 1]), pos(ids[i]))))
-            if want_diags and len(loops) == 1:
-                ids = [vid for vid in reconstruct_loop_vertices(loops[0], builder.edges) if vid in builder.vertices]
-                if len(ids) == 4:
-                    for a, b in ((pos(ids[0]), pos(ids[2])), (pos(ids[1]), pos(ids[3]))):
-                        pair = frozenset((a, b))
-                        if pair not in keys:
-                            diag_keys.add(pair)
-        if want_diags and _EDGE_SOURCE["has_shadow_flags"]:
-            edge_flags = getattr(builder, "edge_flags", None) or {}
-            for eid, (v1, v2) in builder.edges.items():
-                if v1 in builder.vertices and v2 in builder.vertices:
-                    flags = edge_flags.get(eid, 0x02)
-                    # VFF edge_flags: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
-                    if (flags & 0x1A) == 0x18:
-                        diag_keys.add(frozenset((pos(v1), pos(v2))))
+        if want_diags:
+            for face in faces:
+                loops = face.get("loops") or ()
+                if len(loops) == 1:
+                    ids = [vid for vid in reconstruct_loop_vertices(loops[0], builder.edges) if vid in builder.vertices]
+                    if len(ids) == 4:
+                        for a, b in ((pos(ids[0]), pos(ids[2])), (pos(ids[1]), pos(ids[3]))):
+                            pair = frozenset((a, b))
+                            if pair not in keys:
+                                diag_keys.add(pair)
+            if _EDGE_SOURCE["has_shadow_flags"]:
+                edge_flags = getattr(builder, "edge_flags", None) or {}
+                for eid, (v1, v2) in builder.edges.items():
+                    if v1 in builder.vertices and v2 in builder.vertices:
+                        flags = edge_flags.get(eid, 0x02)
+                        # VFF edge_flags: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
+                        if (flags & 0x1A) == 0x18:
+                            diag_keys.add(frozenset((pos(v1), pos(v2))))
     except Exception:  # noqa: BLE001
         keys = None
         diag_keys = None
