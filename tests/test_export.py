@@ -3050,6 +3050,262 @@ def test_export_loose_edges_and_curves():
     print("test_export_loose_edges_and_curves: OK")
 
 
+def test_export_scenes():
+    """Verifies cameras in a ``Scenes`` collection export as SketchUp scenes
+    with exact position, view direction, up vector, projection (perspective or
+    parallel), FOV / orthographic height, tab order, and optional hidden tags
+    — both through ``openskp.create() -> import -> export -> parse`` with
+    nested/rotated/mirrored components and for Blender-authored cameras."""
+    import math
+    import tempfile
+    import mathutils
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def unit(v):
+        n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        assert n > 1e-12, v
+        return (v[0] / n, v[1] / n, v[2] / n)
+
+    def ortho_up(fwd, up_v):
+        f = unit(fwd)
+        dot = up_v[0] * f[0] + up_v[1] * f[1] + up_v[2] * f[2]
+        return unit((up_v[0] - dot * f[0], up_v[1] - dot * f[1], up_v[2] - dot * f[2]))
+
+    def vdist(a, b):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+    def assert_pages_match(got_pages, want_pages, label=""):
+        assert [p.name for p in got_pages] == [p.name for p in want_pages], (
+            label,
+            [p.name for p in got_pages],
+            [p.name for p in want_pages],
+        )
+        for g, w in zip(got_pages, want_pages):
+            assert g.parallel == w.parallel, (label, g.name, g.parallel, w.parallel)
+            assert vdist(g.eye, w.eye) < 1e-2, (label, g.name, g.eye, w.eye)
+            g_fwd = unit(tuple(t - e for t, e in zip(g.target, g.eye)))
+            w_fwd = unit(tuple(t - e for t, e in zip(w.target, w.eye)))
+            assert vdist(g_fwd, w_fwd) < 1e-4, (label, g.name, g_fwd, w_fwd)
+            g_up = ortho_up(g_fwd, g.up)
+            w_up = ortho_up(w_fwd, w.up)
+            assert vdist(g_up, w_up) < 1e-4, (label, g.name, g_up, w_up)
+            if w.parallel:
+                assert abs(g.ortho_height - w.ortho_height) < 1e-2, (
+                    label, g.name, g.ortho_height, w.ortho_height,
+                )
+            else:
+                assert abs(g.fov - w.fov) < 1e-2, (label, g.name, g.fov, w.fov)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "scenes_src.skp")
+        b = openskp.create()
+        mat_red = b.add_material("RedBrick", (190, 60, 50, 255))
+        roof_layer = b.add_layer("Roof")
+
+        with b.add_component_definition("UnitBox") as box_def:
+            box_def.add_face([(0, 0, 0), (20, 0, 0), (20, 20, 0), (0, 20, 0)], material=mat_red)
+            box_def.add_face([(0, 0, 20), (0, 20, 20), (20, 20, 20), (20, 0, 20)], material=mat_red)
+
+        c45 = math.cos(math.radians(45.0))
+        s45 = math.sin(math.radians(45.0))
+        with b.add_component_definition("NestedGroup") as grp_def:
+            grp_def.add_instance(
+                box_def,
+                name="RotBox",
+                translation=(10.0, 5.0, 0.0),
+                matrix3x3=(c45, -s45, 0.0, s45, c45, 0.0, 0.0, 0.0, 1.0),
+            )
+            grp_def.add_instance(
+                box_def,
+                name="MirroredBox",
+                translation=(60.0, 0.0, 0.0),
+                matrix3x3=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            )
+
+        b.add_face([(0, 0, 0), (120, 0, 0), (120, 100, 0), (0, 100, 0)], layer=roof_layer)
+        b.add_instance(grp_def, name="GroupA", translation=(15.0, 25.0, 10.0))
+        b.add_instance(
+            grp_def,
+            name="GroupB_Mirrored",
+            translation=(150.0, 25.0, 10.0),
+            matrix3x3=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        )
+
+        # Non-alphabetical tab order mixing perspective, top-down parallel,
+        # rolled up vector, and side elevation parallel.
+        b.add_scene(
+            "Overview",
+            (240.0, -300.0, 180.0),
+            (40.0, 50.0, 30.0),
+            (0.0, 0.0, 1.0),
+            perspective=True,
+            fov=45.0,
+        )
+        b.add_scene(
+            "Top Plan",
+            (60.0, 40.0, 400.0),
+            (60.0, 40.0, 0.0),
+            (0.0, 1.0, 0.0),
+            perspective=False,
+            ortho_height=180.0,
+        )
+        b.add_scene(
+            "Tilted Detail",
+            (-120.0, 140.0, 90.0),
+            (30.0, 20.0, 40.0),
+            (0.3, -0.2, 0.9327379053),
+            perspective=True,
+            fov=28.5,
+        )
+        b.add_scene(
+            "Alpha",
+            (0.0, -250.0, 50.0),
+            (0.0, 0.0, 50.0),
+            (0.0, 0.0, 1.0),
+            perspective=False,
+            ortho_height=96.0,
+        )
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig_model = openskp.SkpFile.open(src).parse()
+        assert [p.name for p in orig_model.pages] == ["Overview", "Top Plan", "Tilted Detail", "Alpha"]
+
+        for linked_dups in (False, True):
+            _reset_clean_scene()
+            import_skp.import_skp(src, bpy.context, keep_hierarchy=True, linked_duplicates=linked_dups)
+            bpy.context.view_layer.update()
+
+            # Add an optional custom hidden-layers tag on "Top Plan" to verify
+            # hidden_layers pass-through when present.
+            top_cam = bpy.data.objects["Top Plan"]
+            top_cam["sketchup_hidden_layers"] = ["Roof"]
+
+            out = os.path.join(tmp, f"scenes_out_{int(linked_dups)}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0, st
+            assert st["definitions_written"] >= 2, st
+            parsed = openskp.SkpFile.open(out).parse()
+            assert_pages_match(parsed.pages, orig_model.pages, label=f"linked_dups={linked_dups}")
+
+            # Verify hidden_layers carried through on "Top Plan".
+            layer_id_by_name = {ly.name: ly.id for ly in parsed.layers if hasattr(ly, "id")}
+            top_page = next(p for p in parsed.pages if p.name == "Top Plan")
+            if "Roof" in layer_id_by_name:
+                assert layer_id_by_name["Roof"] in top_page.hidden_layers, (
+                    top_page.hidden_layers, layer_id_by_name,
+                )
+            else:
+                assert len(top_page.hidden_layers) == 1, top_page.hidden_layers
+
+        # Real SketchUp fixture round-trip: two_scenes_2021.skp
+        fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "two_scenes_2021.skp")
+        if os.path.isfile(fixture):
+            orig_fix = openskp.SkpFile.open(fixture).parse()
+            want_fix = [p for p in orig_fix.pages if getattr(p, "use_camera", True) and p.eye and p.target]
+            _reset_clean_scene()
+            import_skp.import_skp(fixture, bpy.context, keep_hierarchy=True)
+            bpy.context.view_layer.update()
+            out_fix = os.path.join(tmp, "two_scenes_out.skp")
+            export_skp.export_skp(out_fix, bpy.context)
+            got_fix = openskp.SkpFile.open(out_fix).parse()
+            assert_pages_match(got_fix.pages, want_fix, label="two_scenes_2021")
+
+        # Blender-authored cameras: AUTO sensor_fit (persp & ortho), parented to
+        # rotated+mirrored Empty, non-Scenes camera ignored, hidden camera
+        # ignored, and explicit selection filtering.
+        _reset_clean_scene()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+        cube = bpy.context.active_object
+        cube.select_set(False)
+
+        outside_cam_data = bpy.data.cameras.new("OutsideCam")
+        outside_cam = bpy.data.objects.new("OutsideCam", outside_cam_data)
+        bpy.context.scene.collection.objects.link(outside_cam)
+
+        scenes_coll = bpy.data.collections.new("Scenes")
+        bpy.context.scene.collection.children.link(scenes_coll)
+
+        parent_empty = bpy.data.objects.new("CamRig", None)
+        parent_empty.location = (2.0, -3.0, 1.5)
+        parent_empty.rotation_euler = (0.0, 0.0, math.radians(45.0))
+        parent_empty.scale = (-1.0, 1.0, 1.0)
+        bpy.context.scene.collection.objects.link(parent_empty)
+
+        rig_cam_data = bpy.data.cameras.new("RigPersp")
+        rig_cam_data.type = "PERSP"
+        rig_cam_data.sensor_fit = "AUTO"
+        rig_cam_data.lens = 35.0
+        rig_cam = bpy.data.objects.new("RigPersp", rig_cam_data)
+        rig_cam.parent = parent_empty
+        rig_cam.location = (1.0, 0.5, 0.25)
+        rig_cam.rotation_euler = (math.radians(70.0), 0.0, math.radians(15.0))
+        scenes_coll.objects.link(rig_cam)
+
+        ortho_cam_data = bpy.data.cameras.new("AutoOrtho")
+        ortho_cam_data.type = "ORTHO"
+        ortho_cam_data.sensor_fit = "AUTO"
+        ortho_cam_data.ortho_scale = 8.0
+        ortho_cam = bpy.data.objects.new("AutoOrtho", ortho_cam_data)
+        ortho_cam.location = (0.0, 0.0, 10.0)
+        scenes_coll.objects.link(ortho_cam)
+
+        hidden_cam_data = bpy.data.cameras.new("HiddenCam")
+        hidden_cam = bpy.data.objects.new("HiddenCam", hidden_cam_data)
+        scenes_coll.objects.link(hidden_cam)
+        hidden_cam.hide_set(True)
+
+        bpy.context.view_layer.update()
+
+        # Compute expected vertical FOV & ortho height directly from Blender's view_frame.
+        vf_p = rig_cam_data.view_frame(scene=bpy.context.scene)
+        want_fov = math.degrees(
+            2.0 * math.atan2((max(v.y for v in vf_p) - min(v.y for v in vf_p)) * 0.5, abs(vf_p[0].z))
+        )
+        vf_o = ortho_cam_data.view_frame(scene=bpy.context.scene)
+        want_ortho_in = (max(v.y for v in vf_o) - min(v.y for v in vf_o)) * METRES_TO_INCHES
+        rig_mw = rig_cam.matrix_world.copy()
+        want_rig_eye = tuple(c * METRES_TO_INCHES for c in rig_mw.translation)
+        want_rig_fwd = -(rig_mw.to_3x3() @ mathutils.Vector((0.0, 0.0, 1.0))).normalized()
+        want_rig_up_raw = rig_mw.to_3x3() @ mathutils.Vector((0.0, 1.0, 0.0))
+        want_rig_up = (want_rig_up_raw - want_rig_fwd * want_rig_up_raw.dot(want_rig_fwd)).normalized()
+
+        out_auto = os.path.join(tmp, "blender_cams.skp")
+        export_skp.export_skp(out_auto, bpy.context)
+        parsed_auto = openskp.SkpFile.open(out_auto).parse()
+        assert [p.name for p in parsed_auto.pages] == ["RigPersp", "AutoOrtho"], [
+            p.name for p in parsed_auto.pages
+        ]
+        p_rig, p_ortho = parsed_auto.pages
+        assert not p_rig.parallel
+        assert vdist(p_rig.eye, want_rig_eye) < 1e-2, (p_rig.eye, want_rig_eye)
+        got_rig_fwd = unit(tuple(t - e for t, e in zip(p_rig.target, p_rig.eye)))
+        assert vdist(got_rig_fwd, tuple(want_rig_fwd)) < 1e-4, (got_rig_fwd, tuple(want_rig_fwd))
+        got_rig_up = ortho_up(got_rig_fwd, p_rig.up)
+        assert vdist(got_rig_up, tuple(want_rig_up)) < 1e-4, (got_rig_up, tuple(want_rig_up))
+        assert abs(p_rig.fov - want_fov) < 1e-2, (p_rig.fov, want_fov)
+        assert p_ortho.parallel
+        assert abs(p_ortho.ortho_height - want_ortho_in) < 1e-2, (p_ortho.ortho_height, want_ortho_in)
+
+        # Explicit selection: cube only -> 0 scenes; cube + AutoOrtho -> 1 scene.
+        cube.select_set(True)
+        out_sel0 = os.path.join(tmp, "sel_no_cams.skp")
+        export_skp.export_skp(out_sel0, bpy.context)
+        assert len(openskp.SkpFile.open(out_sel0).parse().pages) == 0
+
+        ortho_cam.select_set(True)
+        out_sel1 = os.path.join(tmp, "sel_one_cam.skp")
+        export_skp.export_skp(out_sel1, bpy.context)
+        parsed_sel1 = openskp.SkpFile.open(out_sel1).parse()
+        assert [p.name for p in parsed_sel1.pages] == ["AutoOrtho"], [p.name for p in parsed_sel1.pages]
+
+    _reset_clean_scene()
+    print("test_export_scenes: OK")
+
+
 if __name__ == "__main__":
     main()
     test_layer_export()
@@ -3068,3 +3324,4 @@ if __name__ == "__main__":
     test_export_front_and_back_paint()
     test_export_same_paint_on_both_sides()
     test_export_loose_edges_and_curves()
+    test_export_scenes()
