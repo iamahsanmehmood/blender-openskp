@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(export): write both front and back materials and UVs for faces painted on both sides (`Front | Back` materials and `Geometry → Backfacing` Mix Shaders), including separate front/back textures, holed faces, and nested/rotated/mirrored components; single-sided faces export unchanged
+
 ## [0.8.0] - 2026-12-05
 
 - fix(export): write each SketchUp face back whole, holes included, instead of the triangles import cut it into, which showed every triangulation line in SketchUp; import marks SketchUp's own edges (`sketchup_edge` edge attribute) so faces side by side stay apart, and flat same-material triangles of other meshes are joined too
