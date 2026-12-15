@@ -2866,6 +2866,190 @@ def test_export_same_paint_on_both_sides():
     print("test_export_same_paint_on_both_sides: OK")
 
 
+def test_export_loose_edges_and_curves():
+    """Loose edges and curves (open polylines, closed loops, junctions,
+    curve-only components, mixed face+edge components, nested/rotated/mirrored
+    components, and plain Blender meshes with both faces and loose edges) must
+    export via add_polyline in the right component and on the right tag, without
+    writing face edges twice."""
+    import tempfile
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def loose_edge_segments(defn):
+        """Returns sorted canonical ``(p1, p2)`` endpoint pairs (rounded to
+        0.01 in) for every edge in ``defn`` not owned by any face."""
+        face_eids = {eid for f in defn.faces.values() for lp in f.loops for eid, _ in lp}
+        segs = []
+        for eid, edge in defn.edges.items():
+            if eid in face_eids:
+                continue
+            v1 = defn.vertices[edge.v1_id]
+            v2 = defn.vertices[edge.v2_id]
+            p1 = (round(float(v1.x), 2), round(float(v1.y), 2), round(float(v1.z), 2))
+            p2 = (round(float(v2.x), 2), round(float(v2.y), 2), round(float(v2.z), 2))
+            segs.append((p1, p2) if p1 <= p2 else (p2, p1))
+        return sorted(segs)
+
+    def face_edge_count(defn):
+        return len({eid for f in defn.faces.values() for lp in f.loops for eid, _ in lp})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "loose_edges_src.skp")
+        b = openskp.create()
+        guides = b.add_layer("Guides")
+        framing = b.add_layer("Framing")
+        rot90_z = (0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        mirror_x = (-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+
+        # 1. Curve-only leaf component (0 faces)
+        with b.add_component_definition("WireBracket") as wire:
+            wire.add_polyline([(0, 0, 0), (12, 0, 0), (12, 8, 0), (12, 8, 6)])
+            wire.add_polyline([(20, 0, 0), (28, 0, 0), (24, 6, 0)], closed=True)
+
+        # 2. Leaf component with BOTH faces AND loose edges
+        with b.add_component_definition("BoxWithAntenna") as box_ant:
+            box_ant.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+            # Loose antenna attached to corner (10, 10, 0) plus detached bar
+            box_ant.add_polyline([(10, 10, 0), (10, 10, 24), (16, 10, 24)])
+            box_ant.add_polyline([(0, -6, 0), (10, -6, 0)])
+
+        # 3. Outer assembly with its own loose edges + nested rotated children
+        with b.add_component_definition("AssemblyDef") as asm:
+            asm.add_polyline([(0, 0, 0), (0, 0, 30), (30, 0, 30)])
+            asm.add_instance(wire, name="NestedWire", translation=(15, 5, 0), matrix3x3=rot90_z, layer=guides)
+            asm.add_instance(box_ant, name="NestedBox", translation=(0, 30, 0), matrix3x3=rot90_z, layer=framing)
+
+        # Root loose edges: open chain, closed rectangle, Y-junction, plus one root face
+        b.add_polyline([(0, 0, 0), (20, 0, 0), (20, 15, 0), (40, 15, 10)])
+        b.add_polyline([(0, 30, 0), (16, 30, 0), (16, 46, 0), (0, 46, 0)], closed=True)
+        b.add_polyline([(60, 0, 0), (72, 0, 0)])
+        b.add_polyline([(60, 0, 0), (60, 12, 0)])
+        b.add_polyline([(60, 0, 0), (60, 0, 12)])
+        b.add_face([(100, 0, 0), (120, 0, 0), (120, 20, 0), (100, 20, 0)])
+
+        b.add_instance(asm, name="AssemblyNormal", translation=(200, 0, 0), matrix3x3=rot90_z, layer=framing)
+        b.add_instance(asm, name="AssemblyMirrored", translation=(-200, 0, 0), matrix3x3=mirror_x, layer=guides)
+        b.add_instance(wire, name="StandaloneWire", translation=(0, -60, 0), layer=guides)
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig = openskp.SkpFile.open(src).parse()
+        orig_defs = {d.name: d for d in orig.definitions.values()}
+
+        for mode_label, linked in (("collection_instances", False), ("linked_duplicates", True)):
+            _reset_clean_scene()
+            import_skp.import_skp(src, bpy.context, keep_hierarchy=True, linked_duplicates=linked)
+            bpy.context.view_layer.update()
+
+            out = os.path.join(tmp, f"loose_edges_out_{mode_label}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0, (mode_label, st)
+
+            got = openskp.SkpFile.open(out).parse()
+            got_defs = {d.name: d for d in got.definitions.values()}
+
+            # Exact definitions (no split of BoxWithAntenna or "(lines)" suffix leak)
+            assert set(got_defs) == {"WireBracket", "BoxWithAntenna", "AssemblyDef"}, (
+                mode_label, set(got_defs)
+            )
+            # Root faces & loose edges match exactly, with no face edges duplicated
+            assert len(got.root.faces) == len(orig.root.faces) == 1, mode_label
+            assert loose_edge_segments(got.root) == loose_edge_segments(orig.root), (
+                mode_label, loose_edge_segments(got.root), loose_edge_segments(orig.root)
+            )
+            assert len(got.root.edges) == face_edge_count(got.root) + len(loose_edge_segments(got.root)), (
+                mode_label, len(got.root.edges)
+            )
+
+            # Each definition's loose edges, face counts, and total edge counts match
+            for dname in ("WireBracket", "BoxWithAntenna", "AssemblyDef"):
+                gd, od = got_defs[dname], orig_defs[dname]
+                assert len(gd.faces) == len(od.faces), (mode_label, dname, len(gd.faces), len(od.faces))
+                assert loose_edge_segments(gd) == loose_edge_segments(od), (
+                    mode_label, dname, loose_edge_segments(gd), loose_edge_segments(od)
+                )
+                assert len(gd.edges) == face_edge_count(gd) + len(loose_edge_segments(gd)), (
+                    mode_label, dname, len(gd.edges), face_edge_count(gd)
+                )
+
+            # Root placements preserve tags, transforms, and mirroring
+            got_insts = {i.name: i for i in got.root.instances}
+            orig_insts = {i.name: i for i in orig.root.instances}
+            assert set(got_insts) == {"AssemblyNormal", "AssemblyMirrored", "StandaloneWire"}, (
+                mode_label, set(got_insts)
+            )
+            for iname in orig_insts:
+                gi, oi = got_insts[iname], orig_insts[iname]
+                assert got.definitions[gi.ref_idx].name == orig.definitions[oi.ref_idx].name, (mode_label, iname)
+                assert (gi.layer or "Layer0") == (oi.layer or "Layer0"), (mode_label, iname, gi.layer, oi.layer)
+                for k in range(12):
+                    assert abs(gi.matrix[k] - oi.matrix[k]) < 1e-2, (mode_label, iname, k, gi.matrix, oi.matrix)
+
+            # Nested placements inside AssemblyDef preserve tags and transforms
+            got_nested = {i.name: i for i in got_defs["AssemblyDef"].instances}
+            orig_nested = {i.name: i for i in orig_defs["AssemblyDef"].instances}
+            assert set(got_nested) == {"NestedWire", "NestedBox"}, (mode_label, set(got_nested))
+            for iname in orig_nested:
+                gi, oi = got_nested[iname], orig_nested[iname]
+                assert got.definitions[gi.ref_idx].name == orig.definitions[oi.ref_idx].name
+                assert (gi.layer or "Layer0") == (oi.layer or "Layer0"), (mode_label, iname, gi.layer, oi.layer)
+                for k in range(12):
+                    assert abs(gi.matrix[k] - oi.matrix[k]) < 1e-2, (mode_label, iname, k, gi.matrix, oi.matrix)
+
+        # Plain Blender meshes: mixed face+loose edges AND edges-only on tags
+        _reset_clean_scene()
+        guides_coll = bpy.data.collections.new("Guides")
+        framing_coll = bpy.data.collections.new("Framing")
+        bpy.context.scene.collection.children.link(guides_coll)
+        bpy.context.scene.collection.children.link(framing_coll)
+
+        # Mixed mesh on "Guides": 1 quad (4 face edges) + 2 loose edges (1 attached to corner, 1 separate)
+        me_mix = bpy.data.meshes.new("MixedMesh")
+        me_mix.from_pydata(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (1, 1, 2), (2, 0, 0), (3, 0, 0)],
+            [(2, 4), (5, 6)],
+            [(0, 1, 2, 3)],
+        )
+        me_mix.update()
+        o_mix = bpy.data.objects.new("MixedMesh", me_mix)
+        guides_coll.objects.link(o_mix)
+
+        # Pure edges-only mesh on "Framing": closed 4-edge square + 2-edge open V
+        me_wire = bpy.data.meshes.new("WireOnly")
+        me_wire.from_pydata(
+            [(0, 3, 0), (1, 3, 0), (1, 4, 0), (0, 4, 0), (2, 3, 0), (2.5, 4, 0), (3, 3, 0)],
+            [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6)],
+            [],
+        )
+        me_wire.update()
+        o_wire = bpy.data.objects.new("WireOnly", me_wire)
+        framing_coll.objects.link(o_wire)
+        bpy.context.view_layer.update()
+
+        plain_out = os.path.join(tmp, "plain_loose_edges.skp")
+        st_plain = export_skp.export_skp(plain_out, bpy.context)
+        assert st_plain["faces_written"] == 1 and st_plain["objects_exported"] == 2, st_plain
+        pm = openskp.SkpFile.open(plain_out).parse()
+        assert len(pm.root.faces) == 1
+        assert face_edge_count(pm.root) == 4
+        loose_segs = loose_edge_segments(pm.root)
+        assert len(loose_segs) == 8, loose_segs  # 2 from MixedMesh + 6 from WireOnly; 0 face edges duplicated
+        assert len(pm.root.edges) == 12, len(pm.root.edges)
+        plain_scene = openskp.SkpFile.open(plain_out).build_scene()
+        edges_by_layer = {}
+        for cs in plain_scene.curve_sets:
+            n_segs = len(cs.points_m) if cs.closed else max(0, len(cs.points_m) - 1)
+            edges_by_layer[cs.layer or "Layer0"] = edges_by_layer.get(cs.layer or "Layer0", 0) + n_segs
+        assert edges_by_layer == {"Framing": 6, "Guides": 2}, edges_by_layer
+
+    _reset_clean_scene()
+    print("test_export_loose_edges_and_curves: OK")
+
+
 if __name__ == "__main__":
     main()
     test_layer_export()
@@ -2883,3 +3067,4 @@ if __name__ == "__main__":
     test_export_joins_triangles_and_writes_textures()
     test_export_front_and_back_paint()
     test_export_same_paint_on_both_sides()
+    test_export_loose_edges_and_curves()
