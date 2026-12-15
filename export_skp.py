@@ -915,6 +915,15 @@ def _imported_side_spec(mat, skp_name, prefer_back=False, use_diffuse=True):
     return _SideSpec(f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, img)
 
 
+def _is_hidden_back_side_material(mat) -> bool:
+    """Whether ``import_skp._hide_back_side`` wired a Transparent BSDF to the
+    backfacing branch of a single-sided imported material."""
+    mix = _active_surface_node(mat)
+    if not _is_backfacing_mix(mix) or not mix.inputs[2].is_linked:
+        return False
+    return mix.inputs[2].links[0].from_node.type == "BSDF_TRANSPARENT"
+
+
 def _imported_pair_names(mat, base):
     if base.count(" | ") == 1:
         return base.split(" | ", 1)
@@ -998,8 +1007,14 @@ def _material_spec(mat, all_material_names=None):
             if recol is None:
                 return None
             rgba, opacity = recol
-            return _FaceSpec(_SideSpec(f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None), None)
-        return _FaceSpec(_imported_side_spec(mat, base, prefer_back=False, use_diffuse=True), None)
+            side = _SideSpec(f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None)
+            return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
+        side = _imported_side_spec(mat, base, prefer_back=False, use_diffuse=True)
+        # An imported material without a back index comes from a double-sided
+        # SketchUp face painted the same on both sides (or inheriting component
+        # paint on both sides); single-sided faces arrive as a Front | Back mix
+        # (or with _hide_back_side).
+        return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
 
     mix = _active_surface_node(mat)
     if _is_backfacing_mix(mix) and mix.inputs[1].is_linked and mix.inputs[2].is_linked:
