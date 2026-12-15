@@ -145,22 +145,37 @@ def _writable_pieces(pts, tris):
 
 class _SkpFace(list):
     """One face for the writer: its outer loop (points in inches), plus the
-    ``holes`` cut out of it and its texture pins ``uv`` (the writer's
-    ``front_uv``, or ``None``). ``parts`` are the faces it was merged from,
-    written instead if the writer refuses the merged face."""
+    ``holes`` cut out of it and its texture pins ``uv`` / ``back_uv`` (the
+    writer's ``front_uv`` / ``back_uv``, or ``None``). ``parts`` are the faces
+    it was merged from, written instead if the writer refuses the merged face."""
 
-    __slots__ = ("holes", "uv", "parts")
+    __slots__ = ("holes", "uv", "back_uv", "parts")
 
-    def __init__(self, pts, holes=(), uv=None, parts=()):
+    def __init__(self, pts, holes=(), uv=None, back_uv=None, parts=()):
         super().__init__(pts)
         self.holes = holes
         self.uv = uv
+        self.back_uv = back_uv
         self.parts = parts
 
 
-# A textured material's image, by name in bpy.data.images, and whether its
-# faces read the back side's UVs (``UVMap_back``) rather than the front's.
-_TextureRef = namedtuple("_TextureRef", ("image_name", "back"))
+# One side (front or back) of a face's SketchUp material: dedup key, SketchUp
+# material name, sRGB 0..255 colour, opacity (None when opaque), and optional
+# Blender image name when textured.
+_SideSpec = namedtuple("_SideSpec", ("key", "name", "rgba", "opacity", "image_name"))
+
+# Both sides of a face's SketchUp paint: each side is a _SideSpec or None
+# (unpainted).
+_FaceSpec = namedtuple("_FaceSpec", ("front", "back"))
+
+
+def _spec_identity(spec):
+    if spec is None:
+        return None
+    return (
+        spec.front.key if spec.front is not None else None,
+        spec.back.key if spec.back is not None else None,
+    )
 
 
 def _sub(a, b):
@@ -311,22 +326,30 @@ def _merge_triangle_group(tris_pts):
 def _merge_coplanar_triangles(items):
     """Joins triangles back into the faces they were cut from.
 
-    ``items`` are ``(pts, uvs, spec, blocked)`` per face, in order.
-    Triangles that share an edge (with no third face on it), lie in one
-    plane, face the same way, carry the same material and, when it's
-    textured, one continuous texture mapping, become one face, holes
-    included: the importer brings a SketchUp face in as triangles, and
-    written back one by one they showed every triangulation edge in
-    SketchUp. ``blocked`` holds a face's edges that are SketchUp edges (as
-    point pairs; ``None`` for a mesh the importer didn't mark): no merge
-    crosses one, so two SketchUp faces side by side stay two. Other faces
-    pass through. Returns ``[(face, spec)]`` with ``face`` a
-    :class:`_SkpFace`."""
-    def spec_key(spec):
-        return (spec[0], spec[5]) if spec else None
+    ``items`` are ``(pts, front_uvs, back_uvs, spec, blocked)`` per face, in
+    order. Triangles that share an edge (with no third face on it), lie in one
+    plane, face the same way, carry the same front/back materials and, when
+    textured on either side, one continuous texture mapping on each textured
+    side, become one face, holes included: the importer brings a SketchUp face
+    in as triangles, and written back one by one they showed every triangulation
+    edge in SketchUp. ``blocked`` holds a face's edges that are SketchUp edges
+    (as point pairs; ``None`` for a mesh the importer didn't mark): no merge
+    crosses one, so two SketchUp faces side by side stay two. Other faces pass
+    through. Returns ``[(face, spec)]`` with ``face`` a :class:`_SkpFace`."""
+    def front_textured(spec):
+        return bool(spec) and spec.front is not None and spec.front.image_name is not None
 
-    def textured(spec):
-        return bool(spec) and spec[4] is not None
+    def back_textured(spec):
+        return bool(spec) and spec.back is not None and spec.back.image_name is not None
+
+    def uv_matches(uv_at, up, u_uvs):
+        if uv_at is None or u_uvs is None:
+            return False
+        for p, (uu, vv) in zip(up, u_uvs):
+            eu, ev = uv_at(p)
+            if abs(eu - uu) > 1e-4 * max(1.0, abs(uu)) or abs(ev - vv) > 1e-4 * max(1.0, abs(vv)):
+                return False
+        return True
 
     n = len(items)
     tri_ids = [i for i, item in enumerate(items) if len(item[0]) == 3]
@@ -344,18 +367,24 @@ def _merge_coplanar_triangles(items):
 
     out = [None] * n
     group_of = {}
-    for i, (pts, uvs, spec, _blocked) in enumerate(items):
+    for i, (pts, front_uvs, back_uvs, spec, _blocked) in enumerate(items):
         if i in group_of:
             continue
-        pins = _uv_pins(pts, uvs) if textured(spec) else None
+        has_front_tex = front_textured(spec)
+        has_back_tex = back_textured(spec)
+        pins = _uv_pins(pts, front_uvs) if has_front_tex else None
+        back_pins = _uv_pins(pts, back_uvs) if has_back_tex else None
         if i not in normals:
-            out[i] = (_SkpFace(pts, uv=pins), spec)
+            out[i] = (_SkpFace(pts, uv=pins, back_uv=back_pins), spec)
             continue
         # Grow a group from this triangle across shared edges.
         seed_n = normals[i]
         seed_pt = pts[0]
-        uv_at = _uv_affine(pins) if pins else None
-        need_uv = textured(spec) and uvs is not None
+        front_uv_at = _uv_affine(pins) if pins else None
+        back_uv_at = _uv_affine(back_pins) if back_pins else None
+        need_front_uv = has_front_tex and front_uvs is not None
+        need_back_uv = has_back_tex and back_uvs is not None
+        seed_spec_id = _spec_identity(spec)
         group = [i]
         group_of[i] = i
         lo = [min(p[k] for p in pts) for k in range(3)]
@@ -370,11 +399,11 @@ def _merge_coplanar_triangles(items):
                 if len(sharing) != 2:
                     continue
                 u = sharing[0] if sharing[1] == t else sharing[1]
-                if (items[t][3] is not None and key in items[t][3]) or (
-                    items[u][3] is not None and key in items[u][3]
+                if (items[t][4] is not None and key in items[t][4]) or (
+                    items[u][4] is not None and key in items[u][4]
                 ):
                     continue
-                if u in group_of or spec_key(items[u][2]) != spec_key(spec):
+                if u in group_of or _spec_identity(items[u][3]) != seed_spec_id:
                     continue
                 if _dot(normals[u], seed_n) < 1.0 - 1e-8:
                     continue
@@ -383,18 +412,10 @@ def _merge_coplanar_triangles(items):
                 tol = 0.4e-6 * max(span, 1.0)
                 if any(abs(_dot(_sub(p, seed_pt), seed_n)) > tol for p in up):
                     continue
-                if need_uv:
-                    u_uvs = items[u][1]
-                    if uv_at is None or u_uvs is None:
-                        continue
-                    ok = True
-                    for p, (uu, vv) in zip(up, u_uvs):
-                        eu, ev = uv_at(p)
-                        if abs(eu - uu) > 1e-4 * max(1.0, abs(uu)) or abs(ev - vv) > 1e-4 * max(1.0, abs(vv)):
-                            ok = False
-                            break
-                    if not ok:
-                        continue
+                if need_front_uv and not uv_matches(front_uv_at, up, items[u][1]):
+                    continue
+                if need_back_uv and not uv_matches(back_uv_at, up, items[u][2]):
+                    continue
                 group_of[u] = i
                 group.append(u)
                 queue.append(u)
@@ -402,7 +423,11 @@ def _merge_coplanar_triangles(items):
                     lo[j] = min(lo[j], *(p[j] for p in up))
                     hi[j] = max(hi[j], *(p[j] for p in up))
         parts = [
-            _SkpFace(items[t][0], uv=_uv_pins(items[t][0], items[t][1]) if textured(spec) else None)
+            _SkpFace(
+                items[t][0],
+                uv=_uv_pins(items[t][0], items[t][1]) if has_front_tex else None,
+                back_uv=_uv_pins(items[t][0], items[t][2]) if has_back_tex else None,
+            )
             for t in group
         ]
         if len(group) == 1:
@@ -414,7 +439,7 @@ def _merge_coplanar_triangles(items):
                 out[t] = (part, spec)
             continue
         outer, holes = merged
-        out[i] = (_SkpFace(outer, holes=holes, uv=pins, parts=parts), spec)
+        out[i] = (_SkpFace(outer, holes=holes, uv=pins, back_uv=back_pins, parts=parts), spec)
     return [face for face in out if face is not None]
 
 
@@ -436,10 +461,12 @@ def _polys_to_faces(local_polys, specs, to_point):
             skipped += 1
             continue
         spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-        tex = spec[4] if spec else None
-        corner_uvs = None
-        if tex is not None:
-            corner_uvs = back_uvs if (tex.back and back_uvs is not None) else uvs
+        front_uv_src = uvs if (spec and spec.front is not None and spec.front.image_name is not None) else None
+        back_uv_src = (
+            (back_uvs if back_uvs is not None else uvs)
+            if (spec and spec.back is not None and spec.back.image_name is not None)
+            else None
+        )
         for idx in pieces:
             blocked = None
             if real_edges is not None:
@@ -450,7 +477,8 @@ def _polys_to_faces(local_polys, specs, to_point):
                 }
             items.append((
                 [pts[k] for k in idx],
-                [corner_uvs[k] for k in idx] if corner_uvs is not None else None,
+                [front_uv_src[k] for k in idx] if front_uv_src is not None else None,
+                [back_uv_src[k] for k in idx] if back_uv_src is not None else None,
                 spec,
                 blocked,
             ))
@@ -603,10 +631,26 @@ def _image_average_linear_rgb(image):
         return None
 
 
-def _surface_node_tree(mat, prefer_back=False):
-    """Returns the shader ``NodeTree`` holding ``mat``'s active surface — either
-    the per-material ``ShaderNodeTree`` inside ``ShaderNodeGroup`` (#41) or
-    ``mat.node_tree`` itself when nodes sit directly on the material."""
+def _find_bsdf(nt):
+    if nt is None:
+        return None
+    return nt.nodes.get("Principled BSDF") or next(
+        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
+    )
+
+
+def _is_backfacing_mix(node) -> bool:
+    """Whether ``node`` is a ``Mix Shader`` driven by ``Geometry > Backfacing``."""
+    if node is None or node.type != "MIX_SHADER":
+        return False
+    fac = node.inputs[0]
+    if not fac.is_linked:
+        return False
+    link = fac.links[0]
+    return link.from_node.type == "NEW_GEOMETRY" and link.from_socket.name == "Backfacing"
+
+
+def _active_surface_node(mat):
     if not getattr(mat, "use_nodes", False) or getattr(mat, "node_tree", None) is None:
         return None
     nt = mat.node_tree
@@ -614,24 +658,68 @@ def _surface_node_tree(mat, prefer_back=False):
         (n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", False)),
         None,
     ) or next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
-    if out is not None and out.inputs["Surface"].is_linked:
-        node = out.inputs["Surface"].links[0].from_node
+    if out is None or not out.inputs["Surface"].is_linked:
+        return None
+    return out.inputs["Surface"].links[0].from_node
+
+
+def _surface_branch(mat, prefer_back=False):
+    """Returns ``(node_tree, bsdf_node)`` for ``mat``'s front or back surface —
+    either the per-material ``ShaderNodeTree`` inside a ``ShaderNodeGroup``
+    (#41) or ``mat.node_tree`` with its active ``Principled BSDF``."""
+    if not getattr(mat, "use_nodes", False) or getattr(mat, "node_tree", None) is None:
+        return None, None
+    nt = mat.node_tree
+    node = _active_surface_node(mat)
+    if node is not None:
         if node.type == "MIX_SHADER":
-            if "openskp_back_material_index" in mat:
+            if "openskp_back_material_index" in mat or _is_backfacing_mix(node):
                 sock = node.inputs[2] if prefer_back else node.inputs[1]
+                if not sock.is_linked:
+                    return None, None
+                node = sock.links[0].from_node
             else:
                 sock = node.inputs[1] if node.inputs[1].is_linked else node.inputs[2]
-            if sock.is_linked:
-                node = sock.links[0].from_node
+                if sock.is_linked:
+                    node = sock.links[0].from_node
         if node.type == "GROUP" and node.node_tree is not None:
-            return node.node_tree
+            return node.node_tree, _find_bsdf(node.node_tree)
+        if node.type == "BSDF_PRINCIPLED":
+            return nt, node
     groups = [n for n in nt.nodes if n.type == "GROUP" and n.node_tree is not None]
     if groups:
-        return groups[1].node_tree if (prefer_back and len(groups) > 1) else groups[0].node_tree
-    return nt
+        chosen = groups[1].node_tree if (prefer_back and len(groups) > 1) else groups[0].node_tree
+        return chosen, _find_bsdf(chosen)
+    return nt, _find_bsdf(nt)
 
 
-def _surface_tree_linear_rgba(nt, only_if_edited=False):
+def _surface_node_tree(mat, prefer_back=False):
+    """Returns the shader ``NodeTree`` holding ``mat``'s active surface — either
+    the per-material ``ShaderNodeTree`` inside ``ShaderNodeGroup`` (#41) or
+    ``mat.node_tree`` itself when nodes sit directly on the material."""
+    return _surface_branch(mat, prefer_back=prefer_back)[0]
+
+
+def _find_upstream_tex_image(node, visited=None):
+    if node is None:
+        return None
+    if visited is None:
+        visited = set()
+    ptr = node.as_pointer()
+    if ptr in visited:
+        return None
+    visited.add(ptr)
+    if node.type == "TEX_IMAGE" and node.image is not None:
+        return node
+    for sock in node.inputs:
+        if sock.is_linked:
+            found = _find_upstream_tex_image(sock.links[0].from_node, visited)
+            if found is not None:
+                return found
+    return None
+
+
+def _surface_tree_linear_rgba(nt, only_if_edited=False, bsdf=None):
     """Reads scene-linear ``(r, g, b, alpha)`` from a surface ``NodeTree``
     (either a per-material ``ShaderNodeTree`` group or a material node tree),
     supporting solid ``Principled BSDF`` colours, ``Image Texture`` nodes, and
@@ -640,9 +728,8 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
     by ``import_skp``."""
     if nt is None:
         return None
-    bsdf = nt.nodes.get("Principled BSDF") or next(
-        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
-    )
+    if bsdf is None:
+        bsdf = _find_bsdf(nt)
     alpha = 1.0
     if bsdf is not None and "Alpha" in bsdf.inputs:
         a_in = bsdf.inputs["Alpha"]
@@ -668,8 +755,10 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
                     return None
             return rgba
 
-        tex_node = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None)
         src_node = bc_in.links[0].from_node
+        tex_node = _find_upstream_tex_image(src_node) or next(
+            (n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None
+        )
         tint_node = src_node if src_node.type == "MIX" else None
         tint_scale = None
         if tint_node is not None:
@@ -709,21 +798,37 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
     return None
 
 
-def _material_rgba_opacity(mat, prefer_back=False):
+def _material_rgba_opacity(mat, prefer_back=False, use_diffuse=True):
     """A Material's export colour and opacity as openskp's writer wants it:
     ``(r, g, b)`` ints 0-255, plus a separate 0.0-1.0 opacity (``None`` when
     fully opaque). Reads edits made inside the per-material ``ShaderNodeGroup``
     (or direct ``Principled BSDF`` / ``Image Texture``) as well as
-    ``Material.diffuse_color`` (#41)."""
+    ``Material.diffuse_color`` (#41). Pass ``use_diffuse=False`` for the back
+    side of a material painted on both sides, whose ``diffuse_color`` belongs
+    to the front side."""
     dc = tuple(float(x) for x in mat.diffuse_color)
+    surf_tree, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+
+    if not use_diffuse:
+        if surf_tree is not None:
+            init_side = surf_tree.get("openskp_initial_rgba")
+            if init_side is not None and len(init_side) == 4:
+                edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
+                if edited is not None:
+                    return _rgba_opacity_from_linear(edited)
+                return _rgba_opacity_from_linear(tuple(float(x) for x in init_side))
+            surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
+            if surf_rgba is not None:
+                return _rgba_opacity_from_linear(surf_rgba)
+        return _rgba_opacity_from_linear(dc)
+
     init = mat.get("openskp_initial_diffuse")
     init_dc = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
-    surf_tree = _surface_node_tree(mat, prefer_back=prefer_back)
 
     if init_dc is not None:
         if any(abs(a - b) > 1e-4 for a, b in zip(dc, init_dc)):
             return _rgba_opacity_from_linear(dc)
-        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True)
+        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
         if edited is not None:
             return _rgba_opacity_from_linear(edited)
         return _rgba_opacity_from_linear(dc)
@@ -731,10 +836,33 @@ def _material_rgba_opacity(mat, prefer_back=False):
     default_dc = (0.8, 0.8, 0.8, 1.0)
     if any(abs(a - b) > 1e-4 for a, b in zip(dc, default_dc)):
         return _rgba_opacity_from_linear(dc)
-    surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False)
+    surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
     if surf_rgba is not None and any(abs(a - b) > 1e-4 for a, b in zip(surf_rgba, default_dc)):
         return _rgba_opacity_from_linear(surf_rgba)
     return _rgba_opacity_from_linear(dc)
+
+
+def _recolored_side_rgba_opacity(mat, prefer_back=False):
+    """Checks whether one side of an unnamed ``openskp_material_N`` fallback
+    material created by ``import_skp`` was recoloured via its
+    ``ShaderNodeGroup`` / ``Principled BSDF`` ``Base Color``/``Alpha``."""
+    dc = tuple(float(x) for x in mat.diffuse_color)
+    init = mat.get("openskp_initial_diffuse")
+    init_tup = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
+    surf_tree, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+    if surf_tree is None:
+        return None
+    if surf_tree.get("openskp_initial_rgba") is not None:
+        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
+        if edited is not None:
+            return _rgba_opacity_from_linear(edited)
+    else:
+        bsdf_col = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
+        if bsdf_col is not None:
+            ref = init_tup if init_tup is not None else dc
+            if any(abs(a - b) > 1e-4 for a, b in zip(bsdf_col, ref)):
+                return _rgba_opacity_from_linear(bsdf_col if init_tup is not None else dc)
+    return None
 
 
 def _recolored_import_slot_rgba_opacity(mat):
@@ -752,91 +880,162 @@ def _recolored_import_slot_rgba_opacity(mat):
 
     sides = (False, True) if "openskp_back_material_index" in mat else (False,)
     for prefer_back in sides:
-        surf_tree = _surface_node_tree(mat, prefer_back=prefer_back)
-        if surf_tree is None:
-            continue
-        if surf_tree.get("openskp_initial_rgba") is not None:
-            edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True)
-            if edited is not None:
-                return _rgba_opacity_from_linear(edited)
-        else:
-            bsdf_col = _surface_tree_linear_rgba(surf_tree, only_if_edited=False)
-            if bsdf_col is not None:
-                ref = init_tup if init_tup is not None else dc
-                if any(abs(a - b) > 1e-4 for a, b in zip(bsdf_col, ref)):
-                    return _rgba_opacity_from_linear(bsdf_col if init_tup is not None else dc)
+        recol = _recolored_side_rgba_opacity(mat, prefer_back=prefer_back)
+        if recol is not None:
+            return recol
     return None
 
 
-def _material_texture(mat, prefer_back=False):
-    """The image ``mat``'s surface shows, when its Base Color reads an Image
-    Texture node directly, as a :data:`_TextureRef`; ``None`` for a solid
-    colour, a recoloured (colorized) texture, or any other node setup, which
-    export as one colour instead. An imported material whose viewport colour
-    was changed by hand exports that colour, as before."""
-    init = mat.get("openskp_initial_diffuse")
-    if init is not None and len(init) == 4:
-        if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(mat.diffuse_color, init)):
-            return None
-    nt = _surface_node_tree(mat, prefer_back=prefer_back)
-    if nt is None:
-        return None
-    bsdf = nt.nodes.get("Principled BSDF") or next(
-        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
-    )
-    if bsdf is None or "Base Color" not in bsdf.inputs or not bsdf.inputs["Base Color"].is_linked:
+def _material_texture(mat, prefer_back=False, use_diffuse=True):
+    """The Blender image name ``mat``'s surface shows when its Base Color reads
+    an Image Texture node directly; ``None`` for a solid colour, a recoloured
+    (colorized) texture, or any other node setup, which export as one colour
+    instead. An imported material whose viewport colour was changed by hand
+    exports that colour on the side ``diffuse_color`` belongs to, as before."""
+    if use_diffuse:
+        init = mat.get("openskp_initial_diffuse")
+        if init is not None and len(init) == 4:
+            if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(mat.diffuse_color, init)):
+                return None
+    nt, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+    if nt is None or bsdf is None or "Base Color" not in bsdf.inputs or not bsdf.inputs["Base Color"].is_linked:
         return None
     src = bsdf.inputs["Base Color"].links[0].from_node
     if src.type != "TEX_IMAGE" or src.image is None:
         return None
     if tuple(src.image.size) == (0, 0) and src.image.packed_file is None and not src.image.filepath:
         return None
-    return _TextureRef(src.image.name, bool(prefer_back))
+    return src.image.name
+
+
+def _imported_side_spec(mat, skp_name, prefer_back=False, use_diffuse=True):
+    rgba, opacity = _material_rgba_opacity(mat, prefer_back=prefer_back, use_diffuse=use_diffuse)
+    img = _material_texture(mat, prefer_back=prefer_back, use_diffuse=use_diffuse)
+    tex_key = f":{img}" if img else ""
+    return _SideSpec(f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, img)
+
+
+def _is_hidden_back_side_material(mat) -> bool:
+    """Whether ``import_skp._hide_back_side`` wired a Transparent BSDF to the
+    backfacing branch of a single-sided imported material."""
+    mix = _active_surface_node(mat)
+    if not _is_backfacing_mix(mix) or not mix.inputs[2].is_linked:
+        return False
+    return mix.inputs[2].links[0].from_node.type == "BSDF_TRANSPARENT"
+
+
+def _imported_pair_names(mat, base):
+    if base.count(" | ") == 1:
+        return base.split(" | ", 1)
+    front_nt = _surface_node_tree(mat, prefer_back=False)
+    back_nt = _surface_node_tree(mat, prefer_back=True)
+    own_nt = getattr(mat, "node_tree", None)
+    if front_nt is not None and back_nt is not None and front_nt is not own_nt and back_nt is not own_nt:
+        return (
+            _strip_blender_dup_suffix(front_nt.name, bpy.data.node_groups),
+            _strip_blender_dup_suffix(back_nt.name, bpy.data.node_groups),
+        )
+    if " | " in base:
+        return base.split(" | ", 1)
+    return base, f"{base}_back"
 
 
 def _material_spec(mat, all_material_names=None):
-    """Returns ``(dedup_key, skp_name, rgba, opacity, texture, on_back)`` for a
-    Blender Material, or ``None`` when unpainted (including untouched
-    ``import_skp`` unnamed fallback slots ``openskp_material_N``, while
-    exporting them if recoloured). ``texture`` is a :data:`_TextureRef` for an
-    image-textured material (``rgba`` is then its average colour, the
-    fallback when the image can't be read), else ``None``. ``on_back`` is
-    ``True`` for an imported ``unpainted | Back`` material: the polygon's
-    front is SketchUp's unpainted side, so the paint goes on the face's back,
-    where it was."""
+    """Returns a :data:`_FaceSpec` ``(front, back)`` for a Blender Material, or
+    ``None`` when both sides are unpainted (including untouched ``import_skp``
+    unnamed fallback slots ``openskp_material_N``, while exporting them if
+    recoloured). Each side is a :data:`_SideSpec` or ``None``."""
     if mat is None:
         return None
     if all_material_names is None:
         all_material_names = bpy.data.materials
     if "openskp_material_index" in mat:
         base = _strip_blender_dup_suffix(mat.name, all_material_names)
-        prefer_back = False
-        if "openskp_back_material_index" in mat and " | " in base:
-            front_name, back_name = base.split(" | ", 1)
+        if "openskp_back_material_index" in mat:
+            front_name, back_name = _imported_pair_names(mat, base)
             front_unpainted = bool(_UNPAINTED_SLOT_RE.match(front_name))
             back_unpainted = bool(_UNPAINTED_SLOT_RE.match(back_name))
             if front_unpainted and back_unpainted:
-                recol = _recolored_import_slot_rgba_opacity(mat)
-                if recol is None:
+                dc = tuple(float(x) for x in mat.diffuse_color)
+                init = mat.get("openskp_initial_diffuse")
+                init_tup = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
+                if init_tup is not None and any(abs(a - b) > 1e-4 for a, b in zip(dc, init_tup)):
+                    rgba, opacity = _rgba_opacity_from_linear(dc)
+                    return _FaceSpec(
+                        _SideSpec(f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity, None),
+                        None,
+                    )
+                f_recol = _recolored_side_rgba_opacity(mat, prefer_back=False)
+                b_recol = _recolored_side_rgba_opacity(mat, prefer_back=True)
+                if f_recol is None and b_recol is None:
                     return None
-                rgba, opacity = recol
-                return (f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity, None, False)
-            prefer_back = front_unpainted and not back_unpainted
-            skp_name = back_name if prefer_back else front_name
-        elif _UNPAINTED_SLOT_RE.match(base):
+                front_side = (
+                    _SideSpec(f"skp:{front_name}:{f_recol[0]}:{f_recol[1]}", front_name, f_recol[0], f_recol[1], None)
+                    if f_recol is not None
+                    else None
+                )
+                back_side = (
+                    _SideSpec(f"skp:{back_name}:{b_recol[0]}:{b_recol[1]}", back_name, b_recol[0], b_recol[1], None)
+                    if b_recol is not None
+                    else None
+                )
+                return _FaceSpec(front_side, back_side)
+            if front_unpainted and not back_unpainted:
+                f_recol = _recolored_side_rgba_opacity(mat, prefer_back=False)
+                front_side = (
+                    _SideSpec(f"skp:{front_name}:{f_recol[0]}:{f_recol[1]}", front_name, f_recol[0], f_recol[1], None)
+                    if f_recol is not None
+                    else None
+                )
+                # Solid view holds the back colour when only the back is painted.
+                back_side = _imported_side_spec(mat, back_name, prefer_back=True, use_diffuse=True)
+                return _FaceSpec(front_side, back_side)
+            if not front_unpainted and back_unpainted:
+                front_side = _imported_side_spec(mat, front_name, prefer_back=False, use_diffuse=True)
+                b_recol = _recolored_side_rgba_opacity(mat, prefer_back=True)
+                back_side = (
+                    _SideSpec(f"skp:{back_name}:{b_recol[0]}:{b_recol[1]}", back_name, b_recol[0], b_recol[1], None)
+                    if b_recol is not None
+                    else None
+                )
+                return _FaceSpec(front_side, back_side)
+            front_side = _imported_side_spec(mat, front_name, prefer_back=False, use_diffuse=True)
+            back_side = _imported_side_spec(mat, back_name, prefer_back=True, use_diffuse=False)
+            return _FaceSpec(front_side, back_side)
+        if _UNPAINTED_SLOT_RE.match(base):
             recol = _recolored_import_slot_rgba_opacity(mat)
             if recol is None:
                 return None
             rgba, opacity = recol
-            return (f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None, False)
-        else:
-            skp_name = base
-        rgba, opacity = _material_rgba_opacity(mat, prefer_back=prefer_back)
-        tex = _material_texture(mat, prefer_back=prefer_back)
-        tex_key = f":{tex.image_name}" if tex else ""
-        return (f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, tex, prefer_back)
+            side = _SideSpec(f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None)
+            return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
+        side = _imported_side_spec(mat, base, prefer_back=False, use_diffuse=True)
+        # An imported material without a back index comes from a double-sided
+        # SketchUp face painted the same on both sides (or inheriting component
+        # paint on both sides); single-sided faces arrive as a Front | Back mix
+        # (or with _hide_back_side).
+        return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
+
+    mix = _active_surface_node(mat)
+    if _is_backfacing_mix(mix) and mix.inputs[1].is_linked and mix.inputs[2].is_linked:
+        own_nt = mat.node_tree
+        f_nt = _surface_node_tree(mat, prefer_back=False)
+        b_nt = _surface_node_tree(mat, prefer_back=True)
+        f_name = f_nt.name if (f_nt is not None and f_nt is not own_nt) else mat.name
+        b_name = b_nt.name if (b_nt is not None and b_nt is not own_nt) else f"{mat.name}_back"
+        f_rgba, f_op = _material_rgba_opacity(mat, prefer_back=False, use_diffuse=True)
+        f_img = _material_texture(mat, prefer_back=False, use_diffuse=True)
+        b_rgba, b_op = _material_rgba_opacity(mat, prefer_back=True, use_diffuse=False)
+        b_img = _material_texture(mat, prefer_back=True, use_diffuse=False)
+        f_key = f"bl:{f_name}:{f_rgba}:{f_op}:{f_img or ''}"
+        b_key = f"bl:{b_name}:{b_rgba}:{b_op}:{b_img or ''}"
+        return _FaceSpec(
+            _SideSpec(f_key, f_name, f_rgba, f_op, f_img),
+            _SideSpec(b_key, b_name, b_rgba, b_op, b_img),
+        )
+
     rgba, opacity = _material_rgba_opacity(mat)
-    return (mat.name, mat.name, rgba, opacity, _material_texture(mat), False)
+    return _FaceSpec(_SideSpec(mat.name, mat.name, rgba, opacity, _material_texture(mat)), None)
 
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -1168,7 +1367,9 @@ def _faces_approx_equal(faces_a, faces_b, pos_tol_in=2e-3) -> bool:
             return False
         if (getattr(pts_a, "uv", None) is None) != (getattr(pts_b, "uv", None) is None):
             return False
-        if ((spec_a[0], spec_a[5]) if spec_a else None) != ((spec_b[0], spec_b[5]) if spec_b else None):
+        if (getattr(pts_a, "back_uv", None) is None) != (getattr(pts_b, "back_uv", None) is None):
+            return False
+        if _spec_identity(spec_a) != _spec_identity(spec_b):
             return False
         if (lay_a or "") != (lay_b or ""):
             return False
@@ -1191,8 +1392,8 @@ def _faces_exact_key(faces):
             tuple(pts),
             tuple(tuple(h) for h in getattr(pts, "holes", ())),
             tuple(getattr(pts, "uv", None) or ()),
-            spec[0] if spec else None,
-            spec[5] if spec else None,
+            tuple(getattr(pts, "back_uv", None) or ()),
+            _spec_identity(spec),
             layer or "",
         )
         for pts, spec, layer in faces
@@ -2205,10 +2406,16 @@ def export_skp(filepath, context):
     tile_size_by_key = {}
     for faces in [definitions[dk]["faces"] for dk in ordered_defs] + [root_faces, hidden_root_faces]:
         for face, spec, _lname in faces:
-            if spec and spec[4] is not None and spec[0] not in tile_size_by_key and getattr(face, "uv", None):
-                size = _tile_size_from_pins(face.uv)
-                if size:
-                    tile_size_by_key[spec[0]] = size
+            if spec is None:
+                continue
+            for side, pins in (
+                (spec.front, getattr(face, "uv", None)),
+                (spec.back, getattr(face, "back_uv", None)),
+            ):
+                if side is not None and side.image_name is not None and side.key not in tile_size_by_key and pins:
+                    size = _tile_size_from_pins(pins)
+                    if size:
+                        tile_size_by_key[side.key] = size
 
     def texture_bytes(image_name):
         if image_name not in image_bytes_cache:
@@ -2216,10 +2423,10 @@ def export_skp(filepath, context):
             image_bytes_cache[image_name] = _image_bytes(image) if image is not None else None
         return image_bytes_cache[image_name]
 
-    def ensure_material(spec):
-        if spec is None:
+    def ensure_material(side):
+        if side is None:
             return None
-        mkey, mname, rgba, opacity, tex, _on_back = spec
+        mkey, mname, rgba, opacity, image_name = side
         if mkey not in material_handle_by_key:
             unique_mname = mname or "Material"
             if unique_mname in used_mat_names:
@@ -2229,7 +2436,7 @@ def export_skp(filepath, context):
                 unique_mname = f"{unique_mname}_{idx}"
             used_mat_names.add(unique_mname)
             handle = None
-            data = texture_bytes(tex.image_name) if tex is not None else None
+            data = texture_bytes(image_name) if image_name is not None else None
             if data:
                 size = tile_size_by_key.get(mkey) or (None, None)
                 try:
@@ -2246,26 +2453,32 @@ def export_skp(filepath, context):
 
     for dk in ordered_defs:
         for _pts, spec, _lname in definitions[dk]["faces"]:
-            ensure_material(spec)
+            if spec is not None:
+                ensure_material(spec.front)
+                ensure_material(spec.back)
     for _pts, spec, _layer_name in root_faces + hidden_root_faces:
-        ensure_material(spec)
+        if spec is not None:
+            ensure_material(spec.front)
+            ensure_material(spec.back)
 
     def write_face(target, face, spec, layer, hidden=False):
         """Writes ``face``; when the writer refuses it, the faces it was
         merged from, so a merge never costs geometry."""
-        mkey = spec[0] if spec else None
-        on_back = bool(spec) and spec[5]
-        handle = material_handle_by_key.get(mkey) if spec else None
-        uv = getattr(face, "uv", None) if mkey in textured_keys else None
+        front = spec.front if spec is not None else None
+        back = spec.back if spec is not None else None
+        front_handle = material_handle_by_key.get(front.key) if front is not None else None
+        back_handle = material_handle_by_key.get(back.key) if back is not None else None
+        front_uv = getattr(face, "uv", None) if (front is not None and front.key in textured_keys) else None
+        back_uv = getattr(face, "back_uv", None) if (back is not None and back.key in textured_keys) else None
         try:
             target.add_face(
                 list(face),
-                material=None if on_back else handle,
-                back_material=handle if on_back else None,
+                material=front_handle,
+                back_material=back_handle,
                 layer=layer,
                 hidden=hidden,
-                front_uv=None if on_back else uv,
-                back_uv=uv if on_back else None,
+                front_uv=front_uv,
+                back_uv=back_uv,
                 holes=[list(h) for h in getattr(face, "holes", ())],
             )
             stats["faces_written"] += 1
@@ -2277,7 +2490,7 @@ def export_skp(filepath, context):
             for part in parts:
                 write_face(target, part, spec, layer, hidden)
             return
-        if uv is not None:
+        if front_uv is not None or back_uv is not None:
             write_face(target, _SkpFace(face), spec, layer, hidden)
             return
         stats["faces_skipped"] += 1
