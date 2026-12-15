@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(export): export loose edges and curves as SketchUp polylines (`add_polyline`) in their owning component definition and on their tag, pairing imported `(lines)` objects with their mesh components and skipping edges owned by faces
 - feat(export): write both front and back materials and UVs for faces painted on both sides (`Front | Back` materials and `Geometry → Backfacing` Mix Shaders), including separate front/back textures, holed faces, and nested/rotated/mirrored components; single-sided faces export unchanged
 
 ## [0.8.0] - 2026-12-05

@@ -110,7 +110,7 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 | | Import | Export |
 |---|---|---|
 | **Faces** | Triangulated meshes, with holes cut correctly. Shared vertices are welded; UV seams are kept. SketchUp's own edges are marked (see [below](#exporting)). | Each SketchUp face is written back whole, holes included. Planar polygons stay whole; only non-planar ones are triangulated. |
-| **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Not exported |
+| **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Loose edges and curves are written as SketchUp polylines in their component and on their tag (face edges are not duplicated) |
 | **Components and groups** | Collection instances, or linked duplicates; with the hierarchy as Empties | Collection instances, linked duplicates and imported hierarchy Empties become SketchUp components and instances, with position, rotation, scale and mirroring |
 | **Materials** (colour and opacity) | One material per SketchUp material, named after it, built on a shared shader node group | One SketchUp material per Blender material, including edits you make in the node group |
 | **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | The image itself, placed by the UVs. Colorized (tinted) textures are written as their average colour |
@@ -239,8 +239,8 @@ A few details:
 ## Limitations
 
 **Export doesn't write yet:** SketchUp's colorize tint (a tinted texture is
-written as its average colour), soft and smooth edges, scenes, texts and
-dimensions, and loose edges.
+written as its average colour), soft and smooth edges, scenes, and texts and
+dimensions.
 
 **Import:**
 
