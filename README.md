@@ -188,8 +188,9 @@ A few details:
 - **Hidden groups and components** (SketchUp's *Hide*) import hidden in
   viewports and renders, together with everything inside them; the hidden
   placement itself carries a `sketchup_hidden` property. Hidden faces are left
-  out, and so are lines hidden in SketchUp. Export writes the placement back hidden, with what is inside it, while
-  it is still hidden in Blender; show it again and it is exported shown.
+  out, and so are lines hidden in SketchUp. Export writes the placement back
+  hidden, with what is inside it, while it is still hidden in Blender; show it
+  again and it is exported shown.
 - **Scenes** become cameras in a `Scenes` collection, named after the scene
   tabs. Scenes that don't save a camera position (tag-only or shadow-only
   scenes) are skipped.
