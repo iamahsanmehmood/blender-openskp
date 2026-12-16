@@ -3192,14 +3192,8 @@ def test_export_scenes():
             assert_pages_match(parsed.pages, orig_model.pages, label=f"linked_dups={linked_dups}")
 
             # Verify hidden_layers carried through on "Top Plan".
-            layer_id_by_name = {ly.name: ly.id for ly in parsed.layers if hasattr(ly, "id")}
             top_page = next(p for p in parsed.pages if p.name == "Top Plan")
-            if "Roof" in layer_id_by_name:
-                assert layer_id_by_name["Roof"] in top_page.hidden_layers, (
-                    top_page.hidden_layers, layer_id_by_name,
-                )
-            else:
-                assert len(top_page.hidden_layers) == 1, top_page.hidden_layers
+            assert top_page.hidden_layers == ["Roof"], top_page.hidden_layers
 
         # Real SketchUp fixture round-trip: two_scenes_2021.skp
         fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "two_scenes_2021.skp")
