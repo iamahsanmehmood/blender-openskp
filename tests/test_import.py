@@ -41,7 +41,7 @@ FIXTURES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture
 # - a genuine, not synthetic, cross-check for texture import.
 EXPECTED = {
     "SU_File.skp": (1, 1, 104, 0, 0, 0, 1, 0, 0),
-    "capilla_quiroz_v17.skp": (3, 4, 871, 2, 2, 20, 1, 0, 3),
+    "capilla_quiroz_v17.skp": (3, 4, 871, 2, 2, 19, 1, 0, 3),
     # OpenSKP's own nesting fixture: groups Outer > Shelf > Inner, each with faces.
     "nesting_2021.skp": (3, 3, 6, 0, 0, 0, 1, 0, 0),
     # One face each with a TIFF, TGA or GIF textured material: TIFF and TGA load as packed
@@ -51,8 +51,9 @@ EXPECTED = {
     "texture_gif_2021.skp": (1, 1, 4, 0, 0, 0, 1, 0, 0),
     # Scene camera fixtures (#26): gondola_v20.skp (1 parallel scene "Cena1",
     # 2 layers: Layer0 + Gondulas Laterais via openskp#615) and two_scenes_2021.skp
-    # (SDK-written: perspective + parallel scenes).
-    "gondola_v20.skp": (12, 81, 3663, 4, 18, 4105, 2, 0, 0),
+    # (SDK-written: perspective + parallel scenes). 3,734 of gondola's 4,105 loose
+    # edges are hidden in SketchUp and left out since openskp 1.10.0.
+    "gondola_v20.skp": (12, 81, 3663, 3, 17, 371, 2, 0, 0),
     "two_scenes_2021.skp": (1, 1, 12, 0, 0, 0, 1, 0, 0),
     # 3-level nested components (Bolt -> Bracket -> Frame) across 4 tags (#28).
     "nested_components_2021.skp": (4, 15, 8, 0, 0, 0, 4, 0, 0),
@@ -1576,18 +1577,18 @@ def check_annotations_import():
             if want_skip:
                 assert any("axis-constrained" in w for w in st_con["warnings"]), st_con["warnings"]
 
-    # 4. capilla_quiroz_v17.skp: 1 positioned leaderless text (openskp#604) and 26 dimensions
-    # (20 carrying offset_vector with 3 splines: dimension line + 2 witness lines, openskp#621)
+    # 4. capilla_quiroz_v17.skp: 1 positioned leaderless text (openskp#604) and 28 dimensions
+    # (22 carrying offset_vector with 3 splines: dimension line + 2 witness lines, openskp#621)
     cap_path = os.path.join(FIXTURES_DIR, "capilla_quiroz_v17.skp")
     objs_before = set(bpy.data.objects)
     stats_cap = import_skp.import_skp(cap_path, keep_hierarchy=True, import_annotations=True)
     cap_objs = set(bpy.data.objects) - objs_before
     bpy.context.view_layer.update()
     assert stats_cap["texts_imported"] == 1 and stats_cap["texts_skipped_no_position"] == 0, stats_cap
-    assert stats_cap["dimensions_imported"] == 26, stats_cap
-    assert stats_cap["dimensions_skipped_unresolved"] == 2, stats_cap
+    assert stats_cap["dimensions_imported"] == 28, stats_cap
+    assert stats_cap["dimensions_skipped_unresolved"] == 0, stats_cap
     cap_dlines = [o for o in cap_objs if o.type == "CURVE" and o.get("sketchup_annotation") == "dimension_line"]
-    assert sum(1 for dline in cap_dlines if len(dline.data.splines) == 3) == 20, [
+    assert sum(1 for dline in cap_dlines if len(dline.data.splines) == 3) == 22, [
         len(dline.data.splines) for dline in cap_dlines
     ]
 
@@ -1862,16 +1863,14 @@ def check_linked_duplicates_off_matches_main():
                 same_paint = sum(r_source[a][2] == r_source[b][2] for a, b in _twin_pairs(r_source))
                 if same_paint:
                     joined_sides[r_name if nth == 0 else f"{r_name}.{nth:03d}"] = same_paint
-            # Exact (2824800 (verts, edges), current (verts, edges)) for the 6 datablocks
+            # Exact (2824800 (verts, edges), current (verts, edges)) for the 4 datablocks
             # where #16 fixes stacked coplanar polygon vertex sets or welds loose-edge curves
             # (ROOT_MODEL of capilla_quiroz_v17.skp also has one joined face, see above):
             expected_ve_deltas = {
                 ("capilla_quiroz_v17.skp", "ROOT_MODEL"): ((247, 730), (258, 743)),
-                ("capilla_quiroz_v17.skp", "ROOT_MODEL (lines)"): ((10, 5), (9, 5)),
                 ("capilla_quiroz_v17.skp", "puerta (lines)"): ((30, 15), (16, 15)),
-                ("gondola_v20.skp", "(3D)shelf2B (lines)"): ((8176, 4088), (3931, 4088)),
+                ("gondola_v20.skp", "(3D)shelf2B (lines)"): ((732, 366), (492, 366)),
                 ("gondola_v20.skp", "Agrupar#8 (lines)"): ((8, 4), (7, 4)),
-                ("gondola_v20.skp", "ROOT_MODEL (lines)"): ((24, 12), (10, 12)),
             }
             for kh in (False, True):
                 _reset_empty_scene()
@@ -2910,6 +2909,88 @@ def check_hidden_placements_import_hidden():
     print("placements hidden in SketchUp: hidden with what is inside them, in all three modes - OK")
 
 
+def _evaluated_world_lines():
+    """Sorted world-space ends of every loose edge shown in the scene."""
+    bpy.context.view_layer.update()
+    lines = []
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        obj = inst.object
+        if obj.type != "MESH" or len(obj.data.polygons):
+            continue
+        world = inst.matrix_world.copy()
+        for edge in obj.data.edges:
+            lines.append(sorted(tuple(world @ obj.data.vertices[v].co) for v in edge.vertices))
+    return sorted(lines)
+
+
+def check_parts_far_from_their_own_origin():
+    """A component whose geometry is drawn far from its own origin imports at
+    the same place as one drawn at its origin: its faces, its loose edges and
+    the components inside it. openskp 1.9.0 and later store the mesh of such a
+    part relative to an offset that is in the node's matrix, and the edge marks
+    the exporter needs must still match it."""
+    import tempfile
+
+    import openskp
+
+    square = [(0.0, 0.0, 0.0), (40.0, 0.0, 0.0), (40.0, 40.0, 0.0), (0.0, 40.0, 0.0)]
+    line = [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (10.0, 0.0, 60.0)]
+
+    def moved(points, by):
+        return [(x + by, y, z) for x, y, z in points]
+
+    def save(path, off, in_root):
+        """The same model, with the part drawn ``off`` inches from its origin."""
+        skp = openskp.create()
+        with skp.add_component_definition("Child") as child:
+            child.add_face(square)
+        if in_root:
+            skp.add_face(moved(square, off))
+            skp.add_polyline(moved(line, off))
+            skp.add_instance(child, translation=(off, 0.0, 100.0))
+        else:
+            with skp.add_component_definition("Part") as part:
+                part.add_face(moved(square, off))
+                part.add_polyline(moved(line, off))
+                part.add_instance(child, translation=(off, 0.0, 100.0))
+            skp.add_instance(part, translation=(-off, 200.0, 0.0))
+        skp.save(path)
+
+    far = 100000.0  # 2.54 km
+    modes = ({}, {"keep_hierarchy": True}, {"linked_duplicates": True})
+    with tempfile.TemporaryDirectory() as tmp:
+        for in_root in (False, True):
+            near_path, far_path = os.path.join(tmp, "near.skp"), os.path.join(tmp, "far.skp")
+            save(near_path, 0.0, in_root)
+            save(far_path, far, in_root)
+            shift = far * 0.0254 if in_root else 0.0
+            for options in modes:
+                label = f"in_root={in_root} {options}"
+                _reset_empty_scene()
+                import_skp.import_skp(near_path, **options)
+                tris_near, lines_near = _evaluated_world_triangles(), _evaluated_world_lines()
+                assert len(tris_near) == 4 and len(lines_near) == 2, (label, len(tris_near), len(lines_near))
+                _reset_empty_scene()
+                import_skp.import_skp(far_path, **options)
+                tris_far = [tuple((x - shift, y, z) for x, y, z in tri) for tri in _evaluated_world_triangles()]
+                lines_far = [[(x - shift, y, z) for x, y, z in ends] for ends in _evaluated_world_lines()]
+                # Blender keeps object positions as float32: 0.25 mm at 2.5 km.
+                _assert_same_world_triangles(tris_near, tris_far, tol_m=1e-3, label=label)
+                assert len(lines_far) == len(lines_near), (label, lines_far)
+                for want, got in zip(lines_near, lines_far):
+                    for p, q in zip(want, got):
+                        assert all(abs(a - b) < 1e-3 for a, b in zip(p, q)), (label, lines_near, lines_far)
+                # Four SketchUp edges per square; the diagonal is not one of them.
+                for mesh in bpy.data.meshes:
+                    if not mesh.polygons:
+                        continue
+                    marks = mesh.attributes.get(import_skp.SKETCHUP_EDGE_ATTRIBUTE)
+                    assert marks is not None, (label, mesh.name)
+                    marked = sum(bool(d.value) for d in marks.data)
+                    assert (marked, len(mesh.edges)) == (4, 5), (label, mesh.name, marked, len(mesh.edges))
+    print("parts drawn far from their own origin: faces, loose edges and children in place - OK")
+
+
 def check_handled_library_notes_are_not_reported():
     import logging
 
@@ -2945,6 +3026,7 @@ def main():
     check_recoloured_textures_need_no_pillow()
     check_hidden_placements_import_hidden()
     check_library_warnings_are_collected()
+    check_parts_far_from_their_own_origin()
     check_handled_library_notes_are_not_reported()
     check_import_reports_no_warnings_for_a_clean_file()
     check_partial_read_warning_is_reported()

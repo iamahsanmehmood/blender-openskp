@@ -188,7 +188,7 @@ A few details:
 - **Hidden groups and components** (SketchUp's *Hide*) import hidden in
   viewports and renders, together with everything inside them; the hidden
   placement itself carries a `sketchup_hidden` property. Hidden faces are left
-  out. Export writes the placement back hidden, with what is inside it, while
+  out, and so are lines hidden in SketchUp. Export writes the placement back hidden, with what is inside it, while
   it is still hidden in Blender; show it again and it is exported shown.
 - **Scenes** become cameras in a `Scenes` collection, named after the scene
   tabs. Scenes that don't save a camera position (tag-only or shadow-only
@@ -253,10 +253,6 @@ A few details:
 - Per-face tag colours inside one mesh, and SketchUp's *Color by Tag* style
   setting, aren't applied yet.
 - GIF textures are left out (see [Materials](#materials)).
-- One SketchUp 5 file seen in the wild, and SketchUp 3 files with rendered
-  definition thumbnails, aren't read by the bundled OpenSKP 1.8.0 yet; see
-  OpenSKP's
-  [version notes](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support).
 - Speed on very large production files hasn't been measured yet.
 
 ## Compatibility
@@ -270,7 +266,7 @@ A few details:
 - **Interface language:** any. Before 0.5.0, importing with Blender's
   interface in a language other than English could fail
   ([#47](https://github.com/iamahsanmehmood/blender-openskp/issues/47)).
-- **OpenSKP:** the add-on bundles OpenSKP 1.8.0.
+- **OpenSKP:** the add-on bundles OpenSKP 1.10.0.
 
 ## Troubleshooting
 
