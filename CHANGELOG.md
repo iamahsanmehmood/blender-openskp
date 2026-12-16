@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(import): add **Preserve Quads** option (`preserve_quads`, off by default) to reconstruct quads from QuadFace Tools diagonals and planar 4-sided SketchUp faces when both triangles share a material (#61)
+
 ## [0.9.0] - 2026-12-16
 
 - feat(export): write the paint on both sides of a face (`Front | Back` materials and `Geometry → Backfacing` Mix Shaders), each side with its own material, texture and UVs, also on faces with holes and in nested, rotated or mirrored components; faces painted on one side export as before (#62)

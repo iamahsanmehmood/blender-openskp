@@ -170,7 +170,7 @@ _UNLOADABLE_TEXTURES = {"image/gif": "GIF"}
 
 # The parsed file's definitions while an import runs, so each mesh can mark
 # which of its edges are real SketchUp edges (see _sketchup_edge_keys).
-_EDGE_SOURCE = {"defs": None, "cache": {}}
+_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False}
 
 # Boolean edge attribute: True on mesh edges that are edges in SketchUp, False
 # on the ones triangulation added. The exporter joins triangles back into one
@@ -190,15 +190,17 @@ def _sketchup_edge_keys(definition_id, zup_vertices, origin=(0.0, 0.0, 0.0)):
     origin = tuple(origin)
     key = (definition_id, bool(zup_vertices), origin)
     cache = _EDGE_SOURCE["cache"]
-    if key in cache:
+    diag_cache = _EDGE_SOURCE["diag_cache"]
+    want_diags = _EDGE_SOURCE["preserve_quads"]
+    if key in cache and (not want_diags or key in diag_cache):
         return cache[key]
     d = defs.get(definition_id)
     builder = d.get("builder") if isinstance(d, dict) else None
     if builder is None:
         cache[key] = None
+        diag_cache[key] = None
         return None
     from array import array
-
     from openskp._face_groups import reconstruct_loop_vertices
 
     f32 = array("f", [0.0, 0.0, 0.0])
@@ -216,16 +218,46 @@ def _sketchup_edge_keys(definition_id, zup_vertices, origin=(0.0, 0.0, 0.0)):
         return p
 
     keys = set()
+    diag_keys = set() if want_diags else None
     try:
-        for face in builder.faces.values():
+        faces = list(builder.faces.values())
+        for face in faces:
             for loop in face.get("loops") or ():
                 ids = [vid for vid in reconstruct_loop_vertices(loop, builder.edges) if vid in builder.vertices]
                 for i in range(len(ids)):
                     keys.add(frozenset((pos(ids[i - 1]), pos(ids[i]))))
+        if want_diags:
+            for face in faces:
+                loops = face.get("loops") or ()
+                if len(loops) == 1:
+                    ids = [vid for vid in reconstruct_loop_vertices(loops[0], builder.edges) if vid in builder.vertices]
+                    if len(ids) == 4:
+                        for a, b in ((pos(ids[0]), pos(ids[2])), (pos(ids[1]), pos(ids[3]))):
+                            pair = frozenset((a, b))
+                            if pair not in keys:
+                                diag_keys.add(pair)
+            edge_flags = getattr(builder, "edge_flags", None) or {}
+            for eid, (v1, v2) in builder.edges.items():
+                if v1 in builder.vertices and v2 in builder.vertices:
+                    flags = edge_flags.get(eid, 0x02)
+                    # soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0)
+                    if (flags & 0x1A) == 0x18:
+                        diag_keys.add(frozenset((pos(v1), pos(v2))))
     except Exception:  # noqa: BLE001
         keys = None
+        diag_keys = None
     cache[key] = keys
+    if want_diags:
+        diag_cache[key] = diag_keys
     return keys
+
+
+def _quad_diagonal_keys(definition_id, zup_vertices, origin=(0.0, 0.0, 0.0)):
+    """Diagonal edge keys to dissolve when Preserve Quads is enabled."""
+    if not _EDGE_SOURCE["preserve_quads"]:
+        return None
+    _sketchup_edge_keys(definition_id, zup_vertices, origin)
+    return _EDGE_SOURCE["diag_cache"].get((definition_id, bool(zup_vertices), tuple(origin)))
 
 
 def _mark_sketchup_edges(mesh, out_verts, edge_keys):
@@ -989,6 +1021,30 @@ def _build_mesh_datablock(
     mesh.update()
     origin = getattr(resource, "origin", None) or (0.0, 0.0, 0.0)
     _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices, origin))
+    diag_keys = _quad_diagonal_keys(resource.definition_id, zup_vertices, origin)
+    if diag_keys and mesh.edges:
+        import bmesh
+
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        to_dissolve = []
+        for e in bm.edges:
+            if (
+                len(e.link_faces) == 2
+                and len(e.link_faces[0].verts) == 3
+                and len(e.link_faces[1].verts) == 3
+                and e.link_faces[0].material_index == e.link_faces[1].material_index
+            ):
+                pair = frozenset((out_verts[e.verts[0].index], out_verts[e.verts[1].index]))
+                if pair in diag_keys:
+                    to_dissolve.append(e)
+        if to_dissolve:
+            bmesh.ops.dissolve_edges(bm, edges=to_dissolve, use_verts=False)
+            bm.to_mesh(mesh)
+            mesh.update()
+        bm.free()
     return mesh
 
 
@@ -2450,6 +2506,8 @@ def import_skp(*args, **kwargs):
     finally:
         _EDGE_SOURCE["defs"] = None
         _EDGE_SOURCE["cache"] = {}
+        _EDGE_SOURCE["diag_cache"] = {}
+        _EDGE_SOURCE["preserve_quads"] = False
 
 
 def _import_skp(
@@ -2459,6 +2517,7 @@ def _import_skp(
     import_annotations=False,
     linked_duplicates=False,
     unpainted_faces="style",
+    preserve_quads=False,
 ):
     """Imports a .skp file into the current (or given) Blender context's
     scene, returning a stats dict. ``keep_hierarchy`` keeps SketchUp's
@@ -2528,6 +2587,8 @@ def _import_skp(
 
     _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
     _EDGE_SOURCE["cache"] = {}
+    _EDGE_SOURCE["diag_cache"] = {}
+    _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
     _align_curves_with_mesh_origins(scene)
     resources_by_id = {r.id: r for r in scene.mesh_resources}
     collection_cache = {}

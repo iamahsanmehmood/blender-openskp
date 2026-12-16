@@ -41,6 +41,14 @@ class IMPORT_OT_openskp(bpy.types.Operator, ImportHelper):
         ),
         default=False,
     )
+    preserve_quads: BoolProperty(
+        name="Preserve Quads",
+        description=(
+            "Reconstruct quads from QuadFace Tools diagonals "
+            "(soft, smooth, cast shadows off) and planar 4-sided faces"
+        ),
+        default=False,
+    )
     unpainted_faces: EnumProperty(
         name="Unpainted Faces",
         description=(
@@ -73,6 +81,7 @@ class IMPORT_OT_openskp(bpy.types.Operator, ImportHelper):
                 import_annotations=self.import_annotations,
                 linked_duplicates=self.linked_duplicates,
                 unpainted_faces=self.unpainted_faces.lower(),
+                preserve_quads=self.preserve_quads,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced to the user, not swallowed
             self.report({"ERROR"}, f"OpenSKP import failed: {exc}")
