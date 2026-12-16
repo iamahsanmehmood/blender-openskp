@@ -7,15 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- chore: bundle openskp 1.10.0 instead of 1.8.0
-- fix(import): lines hidden in SketchUp are left out, as they are on faces; they used to import as loose edges
-- fix(import): parts drawn more than 100 m from their own origin keep full precision; their faces, loose edges and nested components stay together, and their SketchUp edges stay marked for export
-- fix(import): SketchUp 2025 materials that share one picture show it, where some showed a bump map as their colour
-- fix(import): more files open: SketchUp 3, 4 and 5 files with component thumbnails, and older files with images from before 2014
-- fix(import): dimensions of 2020 and earlier files that are attached to something inside a component are imported instead of being skipped
-- feat(export): export cameras in a `Scenes` collection as SketchUp scenes, keeping perspective or parallel projection, field of view or orthographic height, orientation and tab order
-- feat(export): export loose edges and curves as SketchUp polylines (`add_polyline`) in their owning component definition and on their tag, pairing imported `(lines)` objects with their mesh components and skipping edges owned by faces
-- feat(export): write both front and back materials and UVs for faces painted on both sides (`Front | Back` materials and `Geometry → Backfacing` Mix Shaders), including separate front/back textures, holed faces, and nested/rotated/mirrored components; single-sided faces export unchanged
+## [0.9.0] - 2026-12-16
+
+- feat(export): write the paint on both sides of a face (`Front | Back` materials and `Geometry → Backfacing` Mix Shaders), each side with its own material, texture and UVs, also on faces with holes and in nested, rotated or mirrored components; faces painted on one side export as before (#62)
+- feat(export): write loose edges and curves as SketchUp polylines in their component and on their tag; edges that belong to faces are not written twice (#63)
+- feat(export): write cameras in a `Scenes` collection as SketchUp scenes, with perspective or parallel projection, field of view or height, direction and tab order (#64)
+- chore: bundle openskp 1.10.0 instead of 1.8.0 (#65), which brings these import fixes:
+  - lines hidden in SketchUp are left out, as hidden faces already were; they used to import as loose edges
+  - parts drawn more than 100 m from their own origin keep full precision; their faces, loose edges and nested components stay together
+  - SketchUp 2025 materials that share one picture show it, where some showed a bump map as their colour
+  - more files open: SketchUp 3, 4 and 5 files with component thumbnails, and older files with images from before 2014
+  - dimensions of 2020 and earlier files that are attached to something inside a component are imported instead of being skipped
 
 ## [0.8.0] - 2026-12-05
 
