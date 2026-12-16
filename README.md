@@ -116,7 +116,7 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 | **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | The image itself, placed by the UVs. Colorized (tinted) textures are written as their average colour |
 | **Front and back paint** | Both sides, in one `Front \| Back` material | Both sides, including separate front and back textures and UVs |
 | **Tags** (layers) | One collection per tag; hidden tags import hidden | Each object's collection becomes its tag |
-| **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Not exported |
+| **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Cameras in a `Scenes` collection become SketchUp scenes, with position, direction, up vector, projection, FOV and order |
 | **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Not exported |
 | **Modifiers** | | Active modifiers, including Geometry Nodes, are applied |
 | **Units** | Inches to metres | Metres to inches |
@@ -233,14 +233,20 @@ A few details:
   PNG), placed on each face by the mesh's UVs, at the tile size the faces
   show it. A colorized texture, or a colour built from other nodes, is
   written as one colour.
+- **Scenes:** visible cameras in a `Scenes` collection become SketchUp scene
+  tabs in collection order, keeping perspective or parallel projection, field
+  of view or orthographic height, and camera orientation.
 - **File version:** SketchUp 2017 format, which opens in SketchUp 2017 and
   every later version.
 
 ## Limitations
 
-**Export doesn't write yet:** SketchUp's colorize tint (a tinted texture is
-written as its average colour), soft and smooth edges, scenes, and texts and
-dimensions.
+**Export:**
+
+- Doesn't write yet: SketchUp's colorize tint (a tinted texture is written as
+  its average colour), soft and smooth edges, and texts and dimensions.
+- Separate loose lines that meet end to end in Blender are written as one
+  SketchUp curve, because Blender doesn't record which lines were a curve.
 
 **Import:**
 

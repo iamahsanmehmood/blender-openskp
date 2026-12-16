@@ -1652,6 +1652,131 @@ def _iter_collection_objects(coll):
     yield from walk(coll)
 
 
+def _truncate_utf16(text: str, max_units: int = 240) -> str:
+    """Truncates ``text`` so its UTF-16LE encoding is at most ``max_units``
+    code units (SketchUp's scene name limit is 254 UTF-16 code units)."""
+    if len(text.encode("utf-16-le")) // 2 <= max_units:
+        return text
+    out = []
+    units = 0
+    for ch in text:
+        u = len(ch.encode("utf-16-le")) // 2
+        if units + u > max_units:
+            break
+        out.append(ch)
+        units += u
+    return "".join(out)
+
+
+def _is_scenes_collection_name(name: str, all_collection_names) -> bool:
+    return _strip_blender_dup_suffix(name, all_collection_names) == "Scenes"
+
+
+def _collect_scene_cameras(view_layer, all_collection_names, explicit_selection=False, selected_ptrs=()):
+    """Returns visible Blender ``CAMERA`` objects linked inside any shown
+    ``Scenes`` collection (or subcollection beneath it), preserving collection
+    and object order."""
+    cameras = []
+    seen = set()
+
+    def walk(lc, in_scenes=False):
+        if lc.exclude or lc.hide_viewport or lc.collection.hide_viewport:
+            return
+        here_in_scenes = in_scenes or _is_scenes_collection_name(lc.collection.name, all_collection_names)
+        if here_in_scenes:
+            for obj in lc.collection.objects:
+                if obj.type != "CAMERA" or obj.data is None:
+                    continue
+                ptr = obj.as_pointer()
+                if ptr in seen:
+                    continue
+                if explicit_selection:
+                    if ptr not in selected_ptrs:
+                        continue
+                elif not obj.visible_get() or obj.hide_viewport:
+                    continue
+                seen.add(ptr)
+                cameras.append(obj)
+        for ch in lc.children:
+            walk(ch, here_in_scenes)
+
+    walk(view_layer.layer_collection)
+    return cameras
+
+
+def _camera_to_skp_scene(cam_obj, scene, all_object_names):
+    """Converts one Blender Camera object into SketchUp ``add_scene`` kwargs
+    ``(name, eye_in, target_in, up, perspective, fov_deg, ortho_height_in)``,
+    or ``None`` if its transform is degenerate."""
+    cam_data = cam_obj.data
+    if cam_data is None:
+        return None
+    mw = cam_obj.matrix_world
+    eye_m = mw.translation
+    m3 = mw.to_3x3()
+    # A Blender camera looks down local -Z with local +Y as up.
+    forward = -(m3 @ mathutils.Vector((0.0, 0.0, 1.0)))
+    if forward.length <= 1e-12:
+        return None
+    forward.normalize()
+    up_raw = m3 @ mathutils.Vector((0.0, 1.0, 0.0))
+    up_ortho = up_raw - forward * up_raw.dot(forward)
+    up_scale = up_ortho.length
+    if up_scale <= 1e-9:
+        fallback = (
+            mathutils.Vector((0.0, 1.0, 0.0)) if abs(forward.z) > 0.9 else mathutils.Vector((0.0, 0.0, 1.0))
+        )
+        up_ortho = fallback - forward * fallback.dot(forward)
+        up_scale = 1.0
+    up = up_ortho.normalized()
+
+    eye_in = (
+        float(eye_m.x * METRES_TO_INCHES),
+        float(eye_m.y * METRES_TO_INCHES),
+        float(eye_m.z * METRES_TO_INCHES),
+    )
+    target_dist_in = 100.0
+    target_in = (
+        eye_in[0] + float(forward.x) * target_dist_in,
+        eye_in[1] + float(forward.y) * target_dist_in,
+        eye_in[2] + float(forward.z) * target_dist_in,
+    )
+    up_tup = (float(up.x), float(up.y), float(up.z))
+
+    perspective = cam_data.type != "ORTHO"
+    fov_deg = 35.0
+    ortho_height_in = 200.0
+    try:
+        vf = cam_data.view_frame(scene=scene)
+        v_span = max(v.y for v in vf) - min(v.y for v in vf)
+        depth = abs(vf[0].z)
+    except Exception:  # noqa: BLE001
+        v_span = 0.0
+        depth = 0.0
+
+    if perspective:
+        if cam_data.sensor_fit == "VERTICAL" and 0.0 < cam_data.angle < math.pi:
+            fov_deg = math.degrees(cam_data.angle)
+        elif v_span > 1e-9 and depth > 1e-9:
+            fov_deg = math.degrees(2.0 * math.atan2(v_span * 0.5, depth))
+        elif 0.0 < cam_data.angle_y < math.pi:
+            fov_deg = math.degrees(cam_data.angle_y)
+        fov_deg = min(max(float(fov_deg), 1e-3), 179.999)
+    else:
+        if cam_data.sensor_fit == "VERTICAL" and cam_data.ortho_scale > 0.0:
+            ortho_h_m = cam_data.ortho_scale * up_scale
+        elif v_span > 1e-9:
+            ortho_h_m = v_span * up_scale
+        elif cam_data.ortho_scale > 0.0:
+            ortho_h_m = cam_data.ortho_scale * up_scale
+        else:
+            ortho_h_m = 200.0 * INCHES_TO_METRES
+        ortho_height_in = max(float(ortho_h_m * METRES_TO_INCHES), 1e-6)
+
+    raw_name = _strip_blender_dup_suffix(cam_obj.name, all_object_names) or cam_obj.name or "Scene"
+    return raw_name, eye_in, target_in, up_tup, perspective, fov_deg, ortho_height_in
+
+
 def _shown_collection_names(view_layer):
     """Names of the collections the view layer shows: not excluded, and
     neither they nor a parent collection hidden."""
@@ -1880,6 +2005,27 @@ def export_skp(filepath, context):
         return False
 
     top_items = [o for o in active_objs if not has_active_group_ancestor(o)]
+
+    scene_cameras = _collect_scene_cameras(
+        context.view_layer,
+        all_collection_names,
+        explicit_selection=explicit_selection,
+        selected_ptrs=selected_ptrs,
+    )
+    scene_specs = []
+    for cam_obj in scene_cameras:
+        spec = _camera_to_skp_scene(cam_obj, context.scene, all_object_names)
+        if spec is None:
+            continue
+        raw_hidden = cam_obj.get("sketchup_hidden_layers")
+        if raw_hidden is None or isinstance(raw_hidden, (str, bytes)):
+            hidden_names = ()
+        else:
+            try:
+                hidden_names = tuple(str(x) for x in raw_hidden if x)
+            except TypeError:
+                hidden_names = ()
+        scene_specs.append((*spec, hidden_names))
 
     stats = {
         "faces_written": 0,
@@ -2992,6 +3138,9 @@ def export_skp(filepath, context):
         ensure_layer(lname)
     for _dk, _iname, _m3, _tr, lname, _hidden in root_instances:
         ensure_layer(lname)
+    for *_scene_fields, hidden_names in scene_specs:
+        for lname in hidden_names:
+            ensure_layer(lname)
 
     def_handles = {}
     for dk in ordered_defs:
@@ -3032,6 +3181,33 @@ def export_skp(filepath, context):
             hidden=hidden,
         )
         stats["instances_written"] += 1
+
+    used_scene_names = set()
+    for raw_name, eye_in, target_in, up_tup, perspective, fov_deg, ortho_h_in, hidden_names in scene_specs:
+        base_sname = _truncate_utf16(raw_name, 240) or "Scene"
+        sname = base_sname
+        if sname in used_scene_names:
+            idx = 1
+            while f"{base_sname}_{idx}" in used_scene_names:
+                idx += 1
+            sname = f"{base_sname}_{idx}"
+        used_scene_names.add(sname)
+        hidden_handles = [
+            layer_handle_by_name[ln] for ln in hidden_names if ln in layer_handle_by_name
+        ]
+        try:
+            builder.add_scene(
+                sname,
+                eye_in,
+                target_in,
+                up_tup,
+                perspective=perspective,
+                fov=fov_deg,
+                ortho_height=ortho_h_in,
+                hidden_layers=hidden_handles,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     stats["materials_written"] = len(material_handle_by_key)
     stats["layers_written"] = len(layer_handle_by_name)
