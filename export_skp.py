@@ -62,6 +62,16 @@ def _is_source_geom_name(name: str) -> bool:
     return re.sub(r"\.\d{3,}$", "", name).endswith("(source geometry)")
 
 
+def _is_lines_name(name: str) -> bool:
+    return re.sub(r"\.\d{3,}$", "", name).endswith(" (lines)")
+
+
+def _strip_lines_suffix(name: str) -> str:
+    if name.endswith(" (lines)"):
+        return name[: -len(" (lines)")]
+    return name
+
+
 def _strip_blender_dup_suffix(name: str, existing_names) -> str:
     """Strips a trailing ``.001``..``.999``..``.1000+`` suffix only when the
     base name already exists in ``existing_names`` (meaning Blender
@@ -145,22 +155,37 @@ def _writable_pieces(pts, tris):
 
 class _SkpFace(list):
     """One face for the writer: its outer loop (points in inches), plus the
-    ``holes`` cut out of it and its texture pins ``uv`` (the writer's
-    ``front_uv``, or ``None``). ``parts`` are the faces it was merged from,
-    written instead if the writer refuses the merged face."""
+    ``holes`` cut out of it and its texture pins ``uv`` / ``back_uv`` (the
+    writer's ``front_uv`` / ``back_uv``, or ``None``). ``parts`` are the faces
+    it was merged from, written instead if the writer refuses the merged face."""
 
-    __slots__ = ("holes", "uv", "parts")
+    __slots__ = ("holes", "uv", "back_uv", "parts")
 
-    def __init__(self, pts, holes=(), uv=None, parts=()):
+    def __init__(self, pts, holes=(), uv=None, back_uv=None, parts=()):
         super().__init__(pts)
         self.holes = holes
         self.uv = uv
+        self.back_uv = back_uv
         self.parts = parts
 
 
-# A textured material's image, by name in bpy.data.images, and whether its
-# faces read the back side's UVs (``UVMap_back``) rather than the front's.
-_TextureRef = namedtuple("_TextureRef", ("image_name", "back"))
+# One side (front or back) of a face's SketchUp material: dedup key, SketchUp
+# material name, sRGB 0..255 colour, opacity (None when opaque), and optional
+# Blender image name when textured.
+_SideSpec = namedtuple("_SideSpec", ("key", "name", "rgba", "opacity", "image_name"))
+
+# Both sides of a face's SketchUp paint: each side is a _SideSpec or None
+# (unpainted).
+_FaceSpec = namedtuple("_FaceSpec", ("front", "back"))
+
+
+def _spec_identity(spec):
+    if spec is None:
+        return None
+    return (
+        spec.front.key if spec.front is not None else None,
+        spec.back.key if spec.back is not None else None,
+    )
 
 
 def _sub(a, b):
@@ -311,22 +336,30 @@ def _merge_triangle_group(tris_pts):
 def _merge_coplanar_triangles(items):
     """Joins triangles back into the faces they were cut from.
 
-    ``items`` are ``(pts, uvs, spec, blocked)`` per face, in order.
-    Triangles that share an edge (with no third face on it), lie in one
-    plane, face the same way, carry the same material and, when it's
-    textured, one continuous texture mapping, become one face, holes
-    included: the importer brings a SketchUp face in as triangles, and
-    written back one by one they showed every triangulation edge in
-    SketchUp. ``blocked`` holds a face's edges that are SketchUp edges (as
-    point pairs; ``None`` for a mesh the importer didn't mark): no merge
-    crosses one, so two SketchUp faces side by side stay two. Other faces
-    pass through. Returns ``[(face, spec)]`` with ``face`` a
-    :class:`_SkpFace`."""
-    def spec_key(spec):
-        return (spec[0], spec[5]) if spec else None
+    ``items`` are ``(pts, front_uvs, back_uvs, spec, blocked)`` per face, in
+    order. Triangles that share an edge (with no third face on it), lie in one
+    plane, face the same way, carry the same front/back materials and, when
+    textured on either side, one continuous texture mapping on each textured
+    side, become one face, holes included: the importer brings a SketchUp face
+    in as triangles, and written back one by one they showed every triangulation
+    edge in SketchUp. ``blocked`` holds a face's edges that are SketchUp edges
+    (as point pairs; ``None`` for a mesh the importer didn't mark): no merge
+    crosses one, so two SketchUp faces side by side stay two. Other faces pass
+    through. Returns ``[(face, spec)]`` with ``face`` a :class:`_SkpFace`."""
+    def front_textured(spec):
+        return bool(spec) and spec.front is not None and spec.front.image_name is not None
 
-    def textured(spec):
-        return bool(spec) and spec[4] is not None
+    def back_textured(spec):
+        return bool(spec) and spec.back is not None and spec.back.image_name is not None
+
+    def uv_matches(uv_at, up, u_uvs):
+        if uv_at is None or u_uvs is None:
+            return False
+        for p, (uu, vv) in zip(up, u_uvs):
+            eu, ev = uv_at(p)
+            if abs(eu - uu) > 1e-4 * max(1.0, abs(uu)) or abs(ev - vv) > 1e-4 * max(1.0, abs(vv)):
+                return False
+        return True
 
     n = len(items)
     tri_ids = [i for i, item in enumerate(items) if len(item[0]) == 3]
@@ -344,18 +377,24 @@ def _merge_coplanar_triangles(items):
 
     out = [None] * n
     group_of = {}
-    for i, (pts, uvs, spec, _blocked) in enumerate(items):
+    for i, (pts, front_uvs, back_uvs, spec, _blocked) in enumerate(items):
         if i in group_of:
             continue
-        pins = _uv_pins(pts, uvs) if textured(spec) else None
+        has_front_tex = front_textured(spec)
+        has_back_tex = back_textured(spec)
+        pins = _uv_pins(pts, front_uvs) if has_front_tex else None
+        back_pins = _uv_pins(pts, back_uvs) if has_back_tex else None
         if i not in normals:
-            out[i] = (_SkpFace(pts, uv=pins), spec)
+            out[i] = (_SkpFace(pts, uv=pins, back_uv=back_pins), spec)
             continue
         # Grow a group from this triangle across shared edges.
         seed_n = normals[i]
         seed_pt = pts[0]
-        uv_at = _uv_affine(pins) if pins else None
-        need_uv = textured(spec) and uvs is not None
+        front_uv_at = _uv_affine(pins) if pins else None
+        back_uv_at = _uv_affine(back_pins) if back_pins else None
+        need_front_uv = has_front_tex and front_uvs is not None
+        need_back_uv = has_back_tex and back_uvs is not None
+        seed_spec_id = _spec_identity(spec)
         group = [i]
         group_of[i] = i
         lo = [min(p[k] for p in pts) for k in range(3)]
@@ -370,11 +409,11 @@ def _merge_coplanar_triangles(items):
                 if len(sharing) != 2:
                     continue
                 u = sharing[0] if sharing[1] == t else sharing[1]
-                if (items[t][3] is not None and key in items[t][3]) or (
-                    items[u][3] is not None and key in items[u][3]
+                if (items[t][4] is not None and key in items[t][4]) or (
+                    items[u][4] is not None and key in items[u][4]
                 ):
                     continue
-                if u in group_of or spec_key(items[u][2]) != spec_key(spec):
+                if u in group_of or _spec_identity(items[u][3]) != seed_spec_id:
                     continue
                 if _dot(normals[u], seed_n) < 1.0 - 1e-8:
                     continue
@@ -383,18 +422,10 @@ def _merge_coplanar_triangles(items):
                 tol = 0.4e-6 * max(span, 1.0)
                 if any(abs(_dot(_sub(p, seed_pt), seed_n)) > tol for p in up):
                     continue
-                if need_uv:
-                    u_uvs = items[u][1]
-                    if uv_at is None or u_uvs is None:
-                        continue
-                    ok = True
-                    for p, (uu, vv) in zip(up, u_uvs):
-                        eu, ev = uv_at(p)
-                        if abs(eu - uu) > 1e-4 * max(1.0, abs(uu)) or abs(ev - vv) > 1e-4 * max(1.0, abs(vv)):
-                            ok = False
-                            break
-                    if not ok:
-                        continue
+                if need_front_uv and not uv_matches(front_uv_at, up, items[u][1]):
+                    continue
+                if need_back_uv and not uv_matches(back_uv_at, up, items[u][2]):
+                    continue
                 group_of[u] = i
                 group.append(u)
                 queue.append(u)
@@ -402,7 +433,11 @@ def _merge_coplanar_triangles(items):
                     lo[j] = min(lo[j], *(p[j] for p in up))
                     hi[j] = max(hi[j], *(p[j] for p in up))
         parts = [
-            _SkpFace(items[t][0], uv=_uv_pins(items[t][0], items[t][1]) if textured(spec) else None)
+            _SkpFace(
+                items[t][0],
+                uv=_uv_pins(items[t][0], items[t][1]) if has_front_tex else None,
+                back_uv=_uv_pins(items[t][0], items[t][2]) if has_back_tex else None,
+            )
             for t in group
         ]
         if len(group) == 1:
@@ -414,7 +449,7 @@ def _merge_coplanar_triangles(items):
                 out[t] = (part, spec)
             continue
         outer, holes = merged
-        out[i] = (_SkpFace(outer, holes=holes, uv=pins, parts=parts), spec)
+        out[i] = (_SkpFace(outer, holes=holes, uv=pins, back_uv=back_pins, parts=parts), spec)
     return [face for face in out if face is not None]
 
 
@@ -436,10 +471,12 @@ def _polys_to_faces(local_polys, specs, to_point):
             skipped += 1
             continue
         spec = specs[mat_index] if 0 <= mat_index < num_specs else None
-        tex = spec[4] if spec else None
-        corner_uvs = None
-        if tex is not None:
-            corner_uvs = back_uvs if (tex.back and back_uvs is not None) else uvs
+        front_uv_src = uvs if (spec and spec.front is not None and spec.front.image_name is not None) else None
+        back_uv_src = (
+            (back_uvs if back_uvs is not None else uvs)
+            if (spec and spec.back is not None and spec.back.image_name is not None)
+            else None
+        )
         for idx in pieces:
             blocked = None
             if real_edges is not None:
@@ -450,7 +487,8 @@ def _polys_to_faces(local_polys, specs, to_point):
                 }
             items.append((
                 [pts[k] for k in idx],
-                [corner_uvs[k] for k in idx] if corner_uvs is not None else None,
+                [front_uv_src[k] for k in idx] if front_uv_src is not None else None,
+                [back_uv_src[k] for k in idx] if back_uv_src is not None else None,
                 spec,
                 blocked,
             ))
@@ -603,10 +641,26 @@ def _image_average_linear_rgb(image):
         return None
 
 
-def _surface_node_tree(mat, prefer_back=False):
-    """Returns the shader ``NodeTree`` holding ``mat``'s active surface — either
-    the per-material ``ShaderNodeTree`` inside ``ShaderNodeGroup`` (#41) or
-    ``mat.node_tree`` itself when nodes sit directly on the material."""
+def _find_bsdf(nt):
+    if nt is None:
+        return None
+    return nt.nodes.get("Principled BSDF") or next(
+        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
+    )
+
+
+def _is_backfacing_mix(node) -> bool:
+    """Whether ``node`` is a ``Mix Shader`` driven by ``Geometry > Backfacing``."""
+    if node is None or node.type != "MIX_SHADER":
+        return False
+    fac = node.inputs[0]
+    if not fac.is_linked:
+        return False
+    link = fac.links[0]
+    return link.from_node.type == "NEW_GEOMETRY" and link.from_socket.name == "Backfacing"
+
+
+def _active_surface_node(mat):
     if not getattr(mat, "use_nodes", False) or getattr(mat, "node_tree", None) is None:
         return None
     nt = mat.node_tree
@@ -614,24 +668,68 @@ def _surface_node_tree(mat, prefer_back=False):
         (n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", False)),
         None,
     ) or next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
-    if out is not None and out.inputs["Surface"].is_linked:
-        node = out.inputs["Surface"].links[0].from_node
+    if out is None or not out.inputs["Surface"].is_linked:
+        return None
+    return out.inputs["Surface"].links[0].from_node
+
+
+def _surface_branch(mat, prefer_back=False):
+    """Returns ``(node_tree, bsdf_node)`` for ``mat``'s front or back surface —
+    either the per-material ``ShaderNodeTree`` inside a ``ShaderNodeGroup``
+    (#41) or ``mat.node_tree`` with its active ``Principled BSDF``."""
+    if not getattr(mat, "use_nodes", False) or getattr(mat, "node_tree", None) is None:
+        return None, None
+    nt = mat.node_tree
+    node = _active_surface_node(mat)
+    if node is not None:
         if node.type == "MIX_SHADER":
-            if "openskp_back_material_index" in mat:
+            if "openskp_back_material_index" in mat or _is_backfacing_mix(node):
                 sock = node.inputs[2] if prefer_back else node.inputs[1]
+                if not sock.is_linked:
+                    return None, None
+                node = sock.links[0].from_node
             else:
                 sock = node.inputs[1] if node.inputs[1].is_linked else node.inputs[2]
-            if sock.is_linked:
-                node = sock.links[0].from_node
+                if sock.is_linked:
+                    node = sock.links[0].from_node
         if node.type == "GROUP" and node.node_tree is not None:
-            return node.node_tree
+            return node.node_tree, _find_bsdf(node.node_tree)
+        if node.type == "BSDF_PRINCIPLED":
+            return nt, node
     groups = [n for n in nt.nodes if n.type == "GROUP" and n.node_tree is not None]
     if groups:
-        return groups[1].node_tree if (prefer_back and len(groups) > 1) else groups[0].node_tree
-    return nt
+        chosen = groups[1].node_tree if (prefer_back and len(groups) > 1) else groups[0].node_tree
+        return chosen, _find_bsdf(chosen)
+    return nt, _find_bsdf(nt)
 
 
-def _surface_tree_linear_rgba(nt, only_if_edited=False):
+def _surface_node_tree(mat, prefer_back=False):
+    """Returns the shader ``NodeTree`` holding ``mat``'s active surface — either
+    the per-material ``ShaderNodeTree`` inside ``ShaderNodeGroup`` (#41) or
+    ``mat.node_tree`` itself when nodes sit directly on the material."""
+    return _surface_branch(mat, prefer_back=prefer_back)[0]
+
+
+def _find_upstream_tex_image(node, visited=None):
+    if node is None:
+        return None
+    if visited is None:
+        visited = set()
+    ptr = node.as_pointer()
+    if ptr in visited:
+        return None
+    visited.add(ptr)
+    if node.type == "TEX_IMAGE" and node.image is not None:
+        return node
+    for sock in node.inputs:
+        if sock.is_linked:
+            found = _find_upstream_tex_image(sock.links[0].from_node, visited)
+            if found is not None:
+                return found
+    return None
+
+
+def _surface_tree_linear_rgba(nt, only_if_edited=False, bsdf=None):
     """Reads scene-linear ``(r, g, b, alpha)`` from a surface ``NodeTree``
     (either a per-material ``ShaderNodeTree`` group or a material node tree),
     supporting solid ``Principled BSDF`` colours, ``Image Texture`` nodes, and
@@ -640,9 +738,8 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
     by ``import_skp``."""
     if nt is None:
         return None
-    bsdf = nt.nodes.get("Principled BSDF") or next(
-        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
-    )
+    if bsdf is None:
+        bsdf = _find_bsdf(nt)
     alpha = 1.0
     if bsdf is not None and "Alpha" in bsdf.inputs:
         a_in = bsdf.inputs["Alpha"]
@@ -668,8 +765,10 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
                     return None
             return rgba
 
-        tex_node = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None)
         src_node = bc_in.links[0].from_node
+        tex_node = _find_upstream_tex_image(src_node) or next(
+            (n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None
+        )
         tint_node = src_node if src_node.type == "MIX" else None
         tint_scale = None
         if tint_node is not None:
@@ -709,21 +808,37 @@ def _surface_tree_linear_rgba(nt, only_if_edited=False):
     return None
 
 
-def _material_rgba_opacity(mat, prefer_back=False):
+def _material_rgba_opacity(mat, prefer_back=False, use_diffuse=True):
     """A Material's export colour and opacity as openskp's writer wants it:
     ``(r, g, b)`` ints 0-255, plus a separate 0.0-1.0 opacity (``None`` when
     fully opaque). Reads edits made inside the per-material ``ShaderNodeGroup``
     (or direct ``Principled BSDF`` / ``Image Texture``) as well as
-    ``Material.diffuse_color`` (#41)."""
+    ``Material.diffuse_color`` (#41). Pass ``use_diffuse=False`` for the back
+    side of a material painted on both sides, whose ``diffuse_color`` belongs
+    to the front side."""
     dc = tuple(float(x) for x in mat.diffuse_color)
+    surf_tree, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+
+    if not use_diffuse:
+        if surf_tree is not None:
+            init_side = surf_tree.get("openskp_initial_rgba")
+            if init_side is not None and len(init_side) == 4:
+                edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
+                if edited is not None:
+                    return _rgba_opacity_from_linear(edited)
+                return _rgba_opacity_from_linear(tuple(float(x) for x in init_side))
+            surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
+            if surf_rgba is not None:
+                return _rgba_opacity_from_linear(surf_rgba)
+        return _rgba_opacity_from_linear(dc)
+
     init = mat.get("openskp_initial_diffuse")
     init_dc = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
-    surf_tree = _surface_node_tree(mat, prefer_back=prefer_back)
 
     if init_dc is not None:
         if any(abs(a - b) > 1e-4 for a, b in zip(dc, init_dc)):
             return _rgba_opacity_from_linear(dc)
-        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True)
+        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
         if edited is not None:
             return _rgba_opacity_from_linear(edited)
         return _rgba_opacity_from_linear(dc)
@@ -731,10 +846,33 @@ def _material_rgba_opacity(mat, prefer_back=False):
     default_dc = (0.8, 0.8, 0.8, 1.0)
     if any(abs(a - b) > 1e-4 for a, b in zip(dc, default_dc)):
         return _rgba_opacity_from_linear(dc)
-    surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False)
+    surf_rgba = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
     if surf_rgba is not None and any(abs(a - b) > 1e-4 for a, b in zip(surf_rgba, default_dc)):
         return _rgba_opacity_from_linear(surf_rgba)
     return _rgba_opacity_from_linear(dc)
+
+
+def _recolored_side_rgba_opacity(mat, prefer_back=False):
+    """Checks whether one side of an unnamed ``openskp_material_N`` fallback
+    material created by ``import_skp`` was recoloured via its
+    ``ShaderNodeGroup`` / ``Principled BSDF`` ``Base Color``/``Alpha``."""
+    dc = tuple(float(x) for x in mat.diffuse_color)
+    init = mat.get("openskp_initial_diffuse")
+    init_tup = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
+    surf_tree, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+    if surf_tree is None:
+        return None
+    if surf_tree.get("openskp_initial_rgba") is not None:
+        edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True, bsdf=bsdf)
+        if edited is not None:
+            return _rgba_opacity_from_linear(edited)
+    else:
+        bsdf_col = _surface_tree_linear_rgba(surf_tree, only_if_edited=False, bsdf=bsdf)
+        if bsdf_col is not None:
+            ref = init_tup if init_tup is not None else dc
+            if any(abs(a - b) > 1e-4 for a, b in zip(bsdf_col, ref)):
+                return _rgba_opacity_from_linear(bsdf_col if init_tup is not None else dc)
+    return None
 
 
 def _recolored_import_slot_rgba_opacity(mat):
@@ -752,91 +890,162 @@ def _recolored_import_slot_rgba_opacity(mat):
 
     sides = (False, True) if "openskp_back_material_index" in mat else (False,)
     for prefer_back in sides:
-        surf_tree = _surface_node_tree(mat, prefer_back=prefer_back)
-        if surf_tree is None:
-            continue
-        if surf_tree.get("openskp_initial_rgba") is not None:
-            edited = _surface_tree_linear_rgba(surf_tree, only_if_edited=True)
-            if edited is not None:
-                return _rgba_opacity_from_linear(edited)
-        else:
-            bsdf_col = _surface_tree_linear_rgba(surf_tree, only_if_edited=False)
-            if bsdf_col is not None:
-                ref = init_tup if init_tup is not None else dc
-                if any(abs(a - b) > 1e-4 for a, b in zip(bsdf_col, ref)):
-                    return _rgba_opacity_from_linear(bsdf_col if init_tup is not None else dc)
+        recol = _recolored_side_rgba_opacity(mat, prefer_back=prefer_back)
+        if recol is not None:
+            return recol
     return None
 
 
-def _material_texture(mat, prefer_back=False):
-    """The image ``mat``'s surface shows, when its Base Color reads an Image
-    Texture node directly, as a :data:`_TextureRef`; ``None`` for a solid
-    colour, a recoloured (colorized) texture, or any other node setup, which
-    export as one colour instead. An imported material whose viewport colour
-    was changed by hand exports that colour, as before."""
-    init = mat.get("openskp_initial_diffuse")
-    if init is not None and len(init) == 4:
-        if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(mat.diffuse_color, init)):
-            return None
-    nt = _surface_node_tree(mat, prefer_back=prefer_back)
-    if nt is None:
-        return None
-    bsdf = nt.nodes.get("Principled BSDF") or next(
-        (n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None
-    )
-    if bsdf is None or "Base Color" not in bsdf.inputs or not bsdf.inputs["Base Color"].is_linked:
+def _material_texture(mat, prefer_back=False, use_diffuse=True):
+    """The Blender image name ``mat``'s surface shows when its Base Color reads
+    an Image Texture node directly; ``None`` for a solid colour, a recoloured
+    (colorized) texture, or any other node setup, which export as one colour
+    instead. An imported material whose viewport colour was changed by hand
+    exports that colour on the side ``diffuse_color`` belongs to, as before."""
+    if use_diffuse:
+        init = mat.get("openskp_initial_diffuse")
+        if init is not None and len(init) == 4:
+            if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(mat.diffuse_color, init)):
+                return None
+    nt, bsdf = _surface_branch(mat, prefer_back=prefer_back)
+    if nt is None or bsdf is None or "Base Color" not in bsdf.inputs or not bsdf.inputs["Base Color"].is_linked:
         return None
     src = bsdf.inputs["Base Color"].links[0].from_node
     if src.type != "TEX_IMAGE" or src.image is None:
         return None
     if tuple(src.image.size) == (0, 0) and src.image.packed_file is None and not src.image.filepath:
         return None
-    return _TextureRef(src.image.name, bool(prefer_back))
+    return src.image.name
+
+
+def _imported_side_spec(mat, skp_name, prefer_back=False, use_diffuse=True):
+    rgba, opacity = _material_rgba_opacity(mat, prefer_back=prefer_back, use_diffuse=use_diffuse)
+    img = _material_texture(mat, prefer_back=prefer_back, use_diffuse=use_diffuse)
+    tex_key = f":{img}" if img else ""
+    return _SideSpec(f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, img)
+
+
+def _is_hidden_back_side_material(mat) -> bool:
+    """Whether ``import_skp._hide_back_side`` wired a Transparent BSDF to the
+    backfacing branch of a single-sided imported material."""
+    mix = _active_surface_node(mat)
+    if not _is_backfacing_mix(mix) or not mix.inputs[2].is_linked:
+        return False
+    return mix.inputs[2].links[0].from_node.type == "BSDF_TRANSPARENT"
+
+
+def _imported_pair_names(mat, base):
+    if base.count(" | ") == 1:
+        return base.split(" | ", 1)
+    front_nt = _surface_node_tree(mat, prefer_back=False)
+    back_nt = _surface_node_tree(mat, prefer_back=True)
+    own_nt = getattr(mat, "node_tree", None)
+    if front_nt is not None and back_nt is not None and front_nt is not own_nt and back_nt is not own_nt:
+        return (
+            _strip_blender_dup_suffix(front_nt.name, bpy.data.node_groups),
+            _strip_blender_dup_suffix(back_nt.name, bpy.data.node_groups),
+        )
+    if " | " in base:
+        return base.split(" | ", 1)
+    return base, f"{base}_back"
 
 
 def _material_spec(mat, all_material_names=None):
-    """Returns ``(dedup_key, skp_name, rgba, opacity, texture, on_back)`` for a
-    Blender Material, or ``None`` when unpainted (including untouched
-    ``import_skp`` unnamed fallback slots ``openskp_material_N``, while
-    exporting them if recoloured). ``texture`` is a :data:`_TextureRef` for an
-    image-textured material (``rgba`` is then its average colour, the
-    fallback when the image can't be read), else ``None``. ``on_back`` is
-    ``True`` for an imported ``unpainted | Back`` material: the polygon's
-    front is SketchUp's unpainted side, so the paint goes on the face's back,
-    where it was."""
+    """Returns a :data:`_FaceSpec` ``(front, back)`` for a Blender Material, or
+    ``None`` when both sides are unpainted (including untouched ``import_skp``
+    unnamed fallback slots ``openskp_material_N``, while exporting them if
+    recoloured). Each side is a :data:`_SideSpec` or ``None``."""
     if mat is None:
         return None
     if all_material_names is None:
         all_material_names = bpy.data.materials
     if "openskp_material_index" in mat:
         base = _strip_blender_dup_suffix(mat.name, all_material_names)
-        prefer_back = False
-        if "openskp_back_material_index" in mat and " | " in base:
-            front_name, back_name = base.split(" | ", 1)
+        if "openskp_back_material_index" in mat:
+            front_name, back_name = _imported_pair_names(mat, base)
             front_unpainted = bool(_UNPAINTED_SLOT_RE.match(front_name))
             back_unpainted = bool(_UNPAINTED_SLOT_RE.match(back_name))
             if front_unpainted and back_unpainted:
-                recol = _recolored_import_slot_rgba_opacity(mat)
-                if recol is None:
+                dc = tuple(float(x) for x in mat.diffuse_color)
+                init = mat.get("openskp_initial_diffuse")
+                init_tup = tuple(float(x) for x in init) if init is not None and len(init) == 4 else None
+                if init_tup is not None and any(abs(a - b) > 1e-4 for a, b in zip(dc, init_tup)):
+                    rgba, opacity = _rgba_opacity_from_linear(dc)
+                    return _FaceSpec(
+                        _SideSpec(f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity, None),
+                        None,
+                    )
+                f_recol = _recolored_side_rgba_opacity(mat, prefer_back=False)
+                b_recol = _recolored_side_rgba_opacity(mat, prefer_back=True)
+                if f_recol is None and b_recol is None:
                     return None
-                rgba, opacity = recol
-                return (f"skp:{front_name}:{rgba}:{opacity}", front_name, rgba, opacity, None, False)
-            prefer_back = front_unpainted and not back_unpainted
-            skp_name = back_name if prefer_back else front_name
-        elif _UNPAINTED_SLOT_RE.match(base):
+                front_side = (
+                    _SideSpec(f"skp:{front_name}:{f_recol[0]}:{f_recol[1]}", front_name, f_recol[0], f_recol[1], None)
+                    if f_recol is not None
+                    else None
+                )
+                back_side = (
+                    _SideSpec(f"skp:{back_name}:{b_recol[0]}:{b_recol[1]}", back_name, b_recol[0], b_recol[1], None)
+                    if b_recol is not None
+                    else None
+                )
+                return _FaceSpec(front_side, back_side)
+            if front_unpainted and not back_unpainted:
+                f_recol = _recolored_side_rgba_opacity(mat, prefer_back=False)
+                front_side = (
+                    _SideSpec(f"skp:{front_name}:{f_recol[0]}:{f_recol[1]}", front_name, f_recol[0], f_recol[1], None)
+                    if f_recol is not None
+                    else None
+                )
+                # Solid view holds the back colour when only the back is painted.
+                back_side = _imported_side_spec(mat, back_name, prefer_back=True, use_diffuse=True)
+                return _FaceSpec(front_side, back_side)
+            if not front_unpainted and back_unpainted:
+                front_side = _imported_side_spec(mat, front_name, prefer_back=False, use_diffuse=True)
+                b_recol = _recolored_side_rgba_opacity(mat, prefer_back=True)
+                back_side = (
+                    _SideSpec(f"skp:{back_name}:{b_recol[0]}:{b_recol[1]}", back_name, b_recol[0], b_recol[1], None)
+                    if b_recol is not None
+                    else None
+                )
+                return _FaceSpec(front_side, back_side)
+            front_side = _imported_side_spec(mat, front_name, prefer_back=False, use_diffuse=True)
+            back_side = _imported_side_spec(mat, back_name, prefer_back=True, use_diffuse=False)
+            return _FaceSpec(front_side, back_side)
+        if _UNPAINTED_SLOT_RE.match(base):
             recol = _recolored_import_slot_rgba_opacity(mat)
             if recol is None:
                 return None
             rgba, opacity = recol
-            return (f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None, False)
-        else:
-            skp_name = base
-        rgba, opacity = _material_rgba_opacity(mat, prefer_back=prefer_back)
-        tex = _material_texture(mat, prefer_back=prefer_back)
-        tex_key = f":{tex.image_name}" if tex else ""
-        return (f"skp:{skp_name}:{rgba}:{opacity}{tex_key}", skp_name, rgba, opacity, tex, prefer_back)
+            side = _SideSpec(f"skp:{mat.name}:{rgba}:{opacity}", mat.name, rgba, opacity, None)
+            return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
+        side = _imported_side_spec(mat, base, prefer_back=False, use_diffuse=True)
+        # An imported material without a back index comes from a double-sided
+        # SketchUp face painted the same on both sides (or inheriting component
+        # paint on both sides); single-sided faces arrive as a Front | Back mix
+        # (or with _hide_back_side).
+        return _FaceSpec(side, None if _is_hidden_back_side_material(mat) else side)
+
+    mix = _active_surface_node(mat)
+    if _is_backfacing_mix(mix) and mix.inputs[1].is_linked and mix.inputs[2].is_linked:
+        own_nt = mat.node_tree
+        f_nt = _surface_node_tree(mat, prefer_back=False)
+        b_nt = _surface_node_tree(mat, prefer_back=True)
+        f_name = f_nt.name if (f_nt is not None and f_nt is not own_nt) else mat.name
+        b_name = b_nt.name if (b_nt is not None and b_nt is not own_nt) else f"{mat.name}_back"
+        f_rgba, f_op = _material_rgba_opacity(mat, prefer_back=False, use_diffuse=True)
+        f_img = _material_texture(mat, prefer_back=False, use_diffuse=True)
+        b_rgba, b_op = _material_rgba_opacity(mat, prefer_back=True, use_diffuse=False)
+        b_img = _material_texture(mat, prefer_back=True, use_diffuse=False)
+        f_key = f"bl:{f_name}:{f_rgba}:{f_op}:{f_img or ''}"
+        b_key = f"bl:{b_name}:{b_rgba}:{b_op}:{b_img or ''}"
+        return _FaceSpec(
+            _SideSpec(f_key, f_name, f_rgba, f_op, f_img),
+            _SideSpec(b_key, b_name, b_rgba, b_op, b_img),
+        )
+
     rgba, opacity = _material_rgba_opacity(mat)
-    return (mat.name, mat.name, rgba, opacity, _material_texture(mat), False)
+    return _FaceSpec(_SideSpec(mat.name, mat.name, rgba, opacity, _material_texture(mat)), None)
 
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -989,34 +1198,168 @@ def _build_local_mesh_polys(mesh):
     return polys, 0
 
 
-def _get_mesh_polys_and_materials(obj, depsgraph=None, local_mesh_cache=None):
-    """Returns ``(local_polys, local_skipped, materials_list)`` for ``obj``,
-    caching per ``Mesh`` datablock when ``obj`` carries no modifiers and reading
-    evaluated ``mesh.materials`` when modifiers (such as Geometry Nodes
-    ``Set Material``) are present (#28)."""
+def _build_local_loose_polylines(mesh):
+    """Extracts maximal ``([Vector, ...], closed)`` polylines from edges of
+    ``mesh`` that belong to no polygon. Edges owned by any polygon are
+    excluded so face boundaries are never written twice."""
+    num_edges = len(mesh.edges)
+    if num_edges == 0:
+        return ()
+    face_edge_indices = set()
+    if len(mesh.polygons):
+        num_loops = len(mesh.loops)
+        if num_loops:
+            loop_edges = [0] * num_loops
+            mesh.loops.foreach_get("edge_index", loop_edges)
+            face_edge_indices.update(loop_edges)
+        if len(face_edge_indices) == num_edges:
+            return ()
+
+    verts = mesh.vertices
+    edges = []
+    seen = set()
+    adj = {}
+    for e in mesh.edges:
+        if e.index in face_edge_indices:
+            continue
+        u, v = e.vertices[0], e.vertices[1]
+        if u == v:
+            continue
+        if (verts[u].co - verts[v].co).length_squared <= 1e-18:
+            continue
+        key = (u, v) if u < v else (v, u)
+        if key in seen:
+            continue
+        seen.add(key)
+        ei = len(edges)
+        edges.append((u, v))
+        adj.setdefault(u, []).append((v, ei))
+        adj.setdefault(v, []).append((u, ei))
+
+    if not edges:
+        return ()
+
+    used = [False] * len(edges)
+    polylines = []
+
+    # Pass 1: open chains (and loops touching a junction) starting at vertices with degree != 2.
+    for start in adj:
+        if len(adj[start]) == 2:
+            continue
+        for nxt, ei in adj[start]:
+            if used[ei]:
+                continue
+            used[ei] = True
+            chain = [start, nxt]
+            cur = nxt
+            while len(adj[cur]) == 2:
+                step = None
+                for nn, nei in adj[cur]:
+                    if not used[nei]:
+                        step = (nn, nei)
+                        break
+                if step is None:
+                    break
+                nn, nei = step
+                used[nei] = True
+                chain.append(nn)
+                cur = nn
+                if cur == start:
+                    break
+            if chain[0] == chain[-1] and len(chain) >= 4:
+                polylines.append(([verts[vi].co.copy() for vi in chain[:-1]], True))
+            else:
+                polylines.append(([verts[vi].co.copy() for vi in chain], False))
+
+    # Pass 2: pure closed cycles where every vertex has degree 2.
+    for ei, (u, v) in enumerate(edges):
+        if used[ei]:
+            continue
+        used[ei] = True
+        chain = [u, v]
+        cur = v
+        closed = False
+        while True:
+            step = None
+            for nn, nei in adj[cur]:
+                if not used[nei]:
+                    step = (nn, nei)
+                    break
+            if step is None:
+                break
+            nn, nei = step
+            used[nei] = True
+            if nn == u:
+                closed = True
+                break
+            chain.append(nn)
+            cur = nn
+        if closed and len(chain) >= 3:
+            polylines.append(([verts[vi].co.copy() for vi in chain], True))
+        else:
+            polylines.append(([verts[vi].co.copy() for vi in chain], False))
+
+    return tuple(polylines)
+
+
+def _polylines_to_inches(local_polylines, to_point):
+    """Transforms ``([Vector, ...], closed)`` local polylines through
+    ``to_point`` (inches), collapsing any degenerate consecutive points."""
+    out = []
+    for cos, closed in local_polylines:
+        pts = []
+        for co in cos:
+            p = to_point(co)
+            if pts:
+                dx = p[0] - pts[-1][0]
+                dy = p[1] - pts[-1][1]
+                dz = p[2] - pts[-1][2]
+                if dx * dx + dy * dy + dz * dz <= 1e-12:
+                    continue
+            pts.append(p)
+        if closed and len(pts) >= 2:
+            dx = pts[-1][0] - pts[0][0]
+            dy = pts[-1][1] - pts[0][1]
+            dz = pts[-1][2] - pts[0][2]
+            if dx * dx + dy * dy + dz * dz <= 1e-12:
+                pts.pop()
+        if closed and len(pts) < 3:
+            closed = False
+        if len(pts) >= 2:
+            out.append((pts, closed))
+    return out
+
+
+def _get_mesh_geometry_and_materials(obj, depsgraph=None, local_mesh_cache=None):
+    """Returns ``(local_polys, local_polylines, local_skipped, materials_list)``
+    for ``obj``, caching per ``Mesh`` datablock when ``obj`` carries no
+    modifiers and reading evaluated ``mesh.materials`` when modifiers (such as
+    Geometry Nodes ``Set Material``) are present (#28)."""
     if obj.data is None:
-        return (), 0, ()
+        return (), (), 0, ()
     if not obj.modifiers:
         key = obj.data.as_pointer()
         if local_mesh_cache is not None and key in local_mesh_cache:
-            local_polys, local_skipped = local_mesh_cache[key]
+            local_polys, local_polylines, local_skipped = local_mesh_cache[key]
         else:
             mesh = obj.to_mesh()
             try:
                 local_polys, local_skipped = _build_local_mesh_polys(mesh)
+                local_polylines = _build_local_loose_polylines(mesh)
             finally:
                 obj.to_mesh_clear()
             if local_mesh_cache is not None:
-                local_mesh_cache[key] = (local_polys, local_skipped)
+                local_mesh_cache[key] = (local_polys, local_polylines, local_skipped)
         mats = [slot.material for slot in obj.material_slots]
         if not mats and obj.data.materials:
             mats = list(obj.data.materials)
-        return local_polys, local_skipped, mats
+        return local_polys, local_polylines, local_skipped, mats
 
     eval_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
     mesh = eval_obj.to_mesh()
     try:
         local_polys, local_skipped = _build_local_mesh_polys(mesh)
+        local_polylines = _build_local_loose_polylines(mesh)
         eval_slots = eval_obj.material_slots
         mats = []
         n_mats = max(len(mesh.materials), len(eval_slots))
@@ -1027,12 +1370,12 @@ def _get_mesh_polys_and_materials(obj, depsgraph=None, local_mesh_cache=None):
                 mats.append(mesh.materials[idx])
             elif idx < len(eval_slots):
                 mats.append(eval_slots[idx].material)
-        return local_polys, local_skipped, mats
+        return local_polys, local_polylines, local_skipped, mats
     finally:
         eval_obj.to_mesh_clear()
 
 
-def _extract_mesh_faces(
+def _extract_mesh_geometry(
     obj,
     transform,
     stats,
@@ -1040,20 +1383,21 @@ def _extract_mesh_faces(
     local_mesh_cache=None,
     mat_spec_fn=None,
 ):
-    """Extracts ``(pts_inches, mat_spec)`` tuples from ``obj`` transformed by
-    4x4 metre matrix ``transform``."""
-    local_polys, local_skipped, mats = _get_mesh_polys_and_materials(
+    """Extracts ``(faces, polylines)`` from ``obj`` transformed by 4x4 metre
+    matrix ``transform`` into inches."""
+    local_polys, local_polylines, local_skipped, mats = _get_mesh_geometry_and_materials(
         obj, depsgraph, local_mesh_cache
     )
     stats["faces_skipped"] += local_skipped
-    if not local_polys:
-        return []
-
-    resolve_mat = mat_spec_fn if mat_spec_fn is not None else _material_spec
-    specs = [resolve_mat(m) for m in mats]
-    faces, skipped = _polys_to_faces(local_polys, specs, lambda co: _world_point(transform, co))
-    stats["faces_skipped"] += skipped
-    return faces
+    to_pt = lambda co: _world_point(transform, co)  # noqa: E731
+    faces = []
+    if local_polys:
+        resolve_mat = mat_spec_fn if mat_spec_fn is not None else _material_spec
+        specs = [resolve_mat(m) for m in mats]
+        faces, skipped = _polys_to_faces(local_polys, specs, to_pt)
+        stats["faces_skipped"] += skipped
+    polylines = _polylines_to_inches(local_polylines, to_pt) if local_polylines else []
+    return faces, polylines
 
 
 def _try_invert(m4):
@@ -1082,8 +1426,18 @@ def _m3_scale_bound(m3) -> float:
     return math.sqrt(max(r0, r1, r2))
 
 
-def _compute_def_max_radius_in(faces, children, definitions) -> float:
-    max_r = _faces_max_radius_in(faces)
+def _polylines_max_radius_in(polylines) -> float:
+    max_r_sq = 0.0
+    for pts, _closed, _lay in polylines:
+        for px, py, pz in pts:
+            r_sq = px * px + py * py + pz * pz
+            if r_sq > max_r_sq:
+                max_r_sq = r_sq
+    return math.sqrt(max_r_sq)
+
+
+def _compute_def_max_radius_in(faces, children, definitions, polylines=()) -> float:
+    max_r = max(_faces_max_radius_in(faces), _polylines_max_radius_in(polylines))
     for child_key, _iname, m3, tr, _lay, _hidden in children:
         child_r = definitions[child_key]["max_radius_in"]
         tr_len = math.sqrt(tr[0] * tr[0] + tr[1] * tr[1] + tr[2] * tr[2])
@@ -1144,7 +1498,9 @@ def _instance_name_for(
         all_object_names = bpy.data.objects
     if is_imported:
         base = _strip_blender_dup_suffix(raw_name, all_object_names)
-        if not base or base == def_base_name or re.match(r"^(?:mesh|Component)_\d+$", base):
+        if _is_lines_name(raw_name):
+            base = _strip_lines_suffix(base)
+        if not base or base == def_base_name or re.match(r"^(?:mesh|curve|Component)_\d+$", base):
             return ""
         return base
     if m and m.group(1) and f"{m.group(1)}.001" in all_object_names and m.group(1) in all_object_names:
@@ -1168,7 +1524,9 @@ def _faces_approx_equal(faces_a, faces_b, pos_tol_in=2e-3) -> bool:
             return False
         if (getattr(pts_a, "uv", None) is None) != (getattr(pts_b, "uv", None) is None):
             return False
-        if ((spec_a[0], spec_a[5]) if spec_a else None) != ((spec_b[0], spec_b[5]) if spec_b else None):
+        if (getattr(pts_a, "back_uv", None) is None) != (getattr(pts_b, "back_uv", None) is None):
+            return False
+        if _spec_identity(spec_a) != _spec_identity(spec_b):
             return False
         if (lay_a or "") != (lay_b or ""):
             return False
@@ -1191,12 +1549,36 @@ def _faces_exact_key(faces):
             tuple(pts),
             tuple(tuple(h) for h in getattr(pts, "holes", ())),
             tuple(getattr(pts, "uv", None) or ()),
-            spec[0] if spec else None,
-            spec[5] if spec else None,
+            tuple(getattr(pts, "back_uv", None) or ()),
+            _spec_identity(spec),
             layer or "",
         )
         for pts, spec, layer in faces
     )
+
+
+def _polylines_approx_equal(pl_a, pl_b, pos_tol_in=2e-3) -> bool:
+    if pl_a is pl_b:
+        return True
+    if len(pl_a) != len(pl_b):
+        return False
+    for (pts_a, closed_a, lay_a), (pts_b, closed_b, lay_b) in zip(pl_a, pl_b):
+        if len(pts_a) != len(pts_b) or bool(closed_a) != bool(closed_b):
+            return False
+        if (lay_a or "") != (lay_b or ""):
+            return False
+        for pa, pb in zip(pts_a, pts_b):
+            if (
+                abs(pa[0] - pb[0]) > pos_tol_in
+                or abs(pa[1] - pb[1]) > pos_tol_in
+                or abs(pa[2] - pb[2]) > pos_tol_in
+            ):
+                return False
+    return True
+
+
+def _polylines_exact_key(polylines):
+    return tuple((tuple(pts), bool(closed), layer or "") for pts, closed, layer in polylines)
 
 
 def _children_approx_equal(
@@ -1270,6 +1652,131 @@ def _iter_collection_objects(coll):
     yield from walk(coll)
 
 
+def _truncate_utf16(text: str, max_units: int = 240) -> str:
+    """Truncates ``text`` so its UTF-16LE encoding is at most ``max_units``
+    code units (SketchUp's scene name limit is 254 UTF-16 code units)."""
+    if len(text.encode("utf-16-le")) // 2 <= max_units:
+        return text
+    out = []
+    units = 0
+    for ch in text:
+        u = len(ch.encode("utf-16-le")) // 2
+        if units + u > max_units:
+            break
+        out.append(ch)
+        units += u
+    return "".join(out)
+
+
+def _is_scenes_collection_name(name: str, all_collection_names) -> bool:
+    return _strip_blender_dup_suffix(name, all_collection_names) == "Scenes"
+
+
+def _collect_scene_cameras(view_layer, all_collection_names, explicit_selection=False, selected_ptrs=()):
+    """Returns visible Blender ``CAMERA`` objects linked inside any shown
+    ``Scenes`` collection (or subcollection beneath it), preserving collection
+    and object order."""
+    cameras = []
+    seen = set()
+
+    def walk(lc, in_scenes=False):
+        if lc.exclude or lc.hide_viewport or lc.collection.hide_viewport:
+            return
+        here_in_scenes = in_scenes or _is_scenes_collection_name(lc.collection.name, all_collection_names)
+        if here_in_scenes:
+            for obj in lc.collection.objects:
+                if obj.type != "CAMERA" or obj.data is None:
+                    continue
+                ptr = obj.as_pointer()
+                if ptr in seen:
+                    continue
+                if explicit_selection:
+                    if ptr not in selected_ptrs:
+                        continue
+                elif not obj.visible_get() or obj.hide_viewport:
+                    continue
+                seen.add(ptr)
+                cameras.append(obj)
+        for ch in lc.children:
+            walk(ch, here_in_scenes)
+
+    walk(view_layer.layer_collection)
+    return cameras
+
+
+def _camera_to_skp_scene(cam_obj, scene, all_object_names):
+    """Converts one Blender Camera object into SketchUp ``add_scene`` kwargs
+    ``(name, eye_in, target_in, up, perspective, fov_deg, ortho_height_in)``,
+    or ``None`` if its transform is degenerate."""
+    cam_data = cam_obj.data
+    if cam_data is None:
+        return None
+    mw = cam_obj.matrix_world
+    eye_m = mw.translation
+    m3 = mw.to_3x3()
+    # A Blender camera looks down local -Z with local +Y as up.
+    forward = -(m3 @ mathutils.Vector((0.0, 0.0, 1.0)))
+    if forward.length <= 1e-12:
+        return None
+    forward.normalize()
+    up_raw = m3 @ mathutils.Vector((0.0, 1.0, 0.0))
+    up_ortho = up_raw - forward * up_raw.dot(forward)
+    up_scale = up_ortho.length
+    if up_scale <= 1e-9:
+        fallback = (
+            mathutils.Vector((0.0, 1.0, 0.0)) if abs(forward.z) > 0.9 else mathutils.Vector((0.0, 0.0, 1.0))
+        )
+        up_ortho = fallback - forward * fallback.dot(forward)
+        up_scale = 1.0
+    up = up_ortho.normalized()
+
+    eye_in = (
+        float(eye_m.x * METRES_TO_INCHES),
+        float(eye_m.y * METRES_TO_INCHES),
+        float(eye_m.z * METRES_TO_INCHES),
+    )
+    target_dist_in = 100.0
+    target_in = (
+        eye_in[0] + float(forward.x) * target_dist_in,
+        eye_in[1] + float(forward.y) * target_dist_in,
+        eye_in[2] + float(forward.z) * target_dist_in,
+    )
+    up_tup = (float(up.x), float(up.y), float(up.z))
+
+    perspective = cam_data.type != "ORTHO"
+    fov_deg = 35.0
+    ortho_height_in = 200.0
+    try:
+        vf = cam_data.view_frame(scene=scene)
+        v_span = max(v.y for v in vf) - min(v.y for v in vf)
+        depth = abs(vf[0].z)
+    except Exception:  # noqa: BLE001
+        v_span = 0.0
+        depth = 0.0
+
+    if perspective:
+        if cam_data.sensor_fit == "VERTICAL" and 0.0 < cam_data.angle < math.pi:
+            fov_deg = math.degrees(cam_data.angle)
+        elif v_span > 1e-9 and depth > 1e-9:
+            fov_deg = math.degrees(2.0 * math.atan2(v_span * 0.5, depth))
+        elif 0.0 < cam_data.angle_y < math.pi:
+            fov_deg = math.degrees(cam_data.angle_y)
+        fov_deg = min(max(float(fov_deg), 1e-3), 179.999)
+    else:
+        if cam_data.sensor_fit == "VERTICAL" and cam_data.ortho_scale > 0.0:
+            ortho_h_m = cam_data.ortho_scale * up_scale
+        elif v_span > 1e-9:
+            ortho_h_m = v_span * up_scale
+        elif cam_data.ortho_scale > 0.0:
+            ortho_h_m = cam_data.ortho_scale * up_scale
+        else:
+            ortho_h_m = 200.0 * INCHES_TO_METRES
+        ortho_height_in = max(float(ortho_h_m * METRES_TO_INCHES), 1e-6)
+
+    raw_name = _strip_blender_dup_suffix(cam_obj.name, all_object_names) or cam_obj.name or "Scene"
+    return raw_name, eye_in, target_in, up_tup, perspective, fov_deg, ortho_height_in
+
+
 def _shown_collection_names(view_layer):
     """Names of the collections the view layer shows: not excluded, and
     neither they nor a parent collection hidden."""
@@ -1339,6 +1846,7 @@ def export_skp(filepath, context):
     all_object_names = {o.name for o in bpy.data.objects}
     all_collection_names = {c.name for c in bpy.data.collections}
     all_material_names = {m.name for m in bpy.data.materials}
+    all_mesh_names = {m.name for m in bpy.data.meshes}
 
     # Build O(1) parent -> children and object -> collection-names maps once per
     # export (Object.children and Object.users_collection scan the whole blend
@@ -1455,8 +1963,7 @@ def export_skp(filepath, context):
     def mark_instanced_collection(coll, def_hint=None):
         if coll is None:
             return
-        is_lines_coll = re.sub(r"\.\d{3,}$", "", coll.name).endswith(" (lines)")
-        if def_hint and not is_lines_coll and coll.name not in coll_skp_def_hint:
+        if def_hint and coll.name not in coll_skp_def_hint:
             coll_skp_def_hint[coll.name] = def_hint
         if coll.name in instanced_colls:
             return
@@ -1499,6 +2006,27 @@ def export_skp(filepath, context):
 
     top_items = [o for o in active_objs if not has_active_group_ancestor(o)]
 
+    scene_cameras = _collect_scene_cameras(
+        context.view_layer,
+        all_collection_names,
+        explicit_selection=explicit_selection,
+        selected_ptrs=selected_ptrs,
+    )
+    scene_specs = []
+    for cam_obj in scene_cameras:
+        spec = _camera_to_skp_scene(cam_obj, context.scene, all_object_names)
+        if spec is None:
+            continue
+        raw_hidden = cam_obj.get("sketchup_hidden_layers")
+        if raw_hidden is None or isinstance(raw_hidden, (str, bytes)):
+            hidden_names = ()
+        else:
+            try:
+                hidden_names = tuple(str(x) for x in raw_hidden if x)
+            except TypeError:
+                hidden_names = ()
+        scene_specs.append((*spec, hidden_names))
+
     stats = {
         "faces_written": 0,
         "faces_skipped": 0,
@@ -1535,16 +2063,27 @@ def export_skp(filepath, context):
             return obj.instance_collection.name in source_collections
         return "sketchup_definition" in obj
 
+    def is_imported_curve_component_mesh(obj) -> bool:
+        if obj.type != "MESH" or obj.data is None:
+            return False
+        if obj.get("sketchup_own_geometry", False) or not obj.get("openskp_zup_frame", False):
+            return False
+        if len(obj.data.polygons) > 0 or len(obj.data.edges) == 0:
+            return False
+        dname = _strip_blender_dup_suffix(obj.data.name, all_mesh_names)
+        if not dname.endswith(" (lines)"):
+            return False
+        base = _strip_lines_suffix(dname)
+        return bool(base) and base != "ROOT_MODEL"
+
     def is_linked_component_mesh(obj) -> bool:
+        if obj.type != "MESH" or obj.data is None or obj.get("sketchup_own_geometry", False):
+            return False
         return (
-            obj.type == "MESH"
-            and obj.data is not None
-            and not obj.get("sketchup_own_geometry", False)
-            and (
-                bool(obj.get("sketchup_is_component", False))
-                or bool(obj.get("sketchup_is_group", False))
-                or ("sketchup_component_definition" in obj.data)
-            )
+            bool(obj.get("sketchup_is_component", False))
+            or bool(obj.get("sketchup_is_group", False))
+            or ("sketchup_component_definition" in obj.data)
+            or is_imported_curve_component_mesh(obj)
         )
 
     def coll_coord_matrix(coll):
@@ -1559,23 +2098,153 @@ def export_skp(filepath, context):
         if coll.name in coll_skp_def_hint and coll_skp_def_hint[coll.name]:
             return coll_skp_def_hint[coll.name]
         if coll.name in source_collections:
-            return _strip_blender_dup_suffix(coll.name, all_collection_names)
+            base = _strip_blender_dup_suffix(coll.name, all_collection_names)
+            return _strip_lines_suffix(base) if _is_lines_name(coll.name) else base
         return coll.name
+
+    # Pair leaf component/group "(lines)" placements with their matching mesh
+    # placement so a SketchUp definition containing both faces and loose edges
+    # exports as ONE SketchUp component definition instead of two.
+    paired_curve_by_mesh_ptr = {}
+    consumed_curve_ptrs = set()
+
+    def _same_skp_world(obj_a, obj_b) -> bool:
+        ma = empty_skp_world_matrix(obj_a)
+        mb = empty_skp_world_matrix(obj_b)
+        inv = _try_invert(ma)
+        if inv is None:
+            return False
+        return _is_identity_matrix(inv @ mb, radius_in=1.0)
+
+    mesh_empties_by_parent = {}
+    group_meshes_by_parent = {}
+    for o in active_objs:
+        pptr = o.parent.as_pointer() if o.parent is not None else None
+        if (
+            _is_collection_empty(o)
+            and o.instance_collection.name in source_collections
+            and not _is_lines_name(o.instance_collection.name)
+            and collection_base_name(o.instance_collection) != "ROOT_MODEL"
+        ):
+            mesh_empties_by_parent.setdefault(pptr, []).append(o)
+        elif (
+            o.type == "MESH"
+            and o.data is not None
+            and o.get("sketchup_is_group", False)
+            and not o.get("sketchup_own_geometry", False)
+            and len(o.data.polygons) > 0
+        ):
+            group_meshes_by_parent.setdefault(pptr, []).append(o)
+
+    for o in active_objs:
+        # (a) Collection-instance "(lines)" sibling of a leaf mesh Empty
+        if (
+            _is_collection_empty(o)
+            and o.instance_collection.name in source_collections
+            and _is_lines_name(o.instance_collection.name)
+            and collection_base_name(o.instance_collection) != "ROOT_MODEL"
+        ):
+            c_def = o.get("sketchup_definition") or collection_base_name(o.instance_collection)
+            if (
+                o.parent is not None
+                and o.parent.as_pointer() in active_ptrs
+                and _is_group_empty(o.parent)
+                and c_def == (o.parent.get("sketchup_definition") or o.parent.name or "Group")
+                and layer_of(o) == layer_of(o.parent)
+                and _same_skp_world(o.parent, o)
+            ):
+                continue
+            pptr = o.parent.as_pointer() if o.parent is not None else None
+            c_guid = o.get("sketchup_guid")
+            c_layer = layer_of(o)
+            c_hid = is_exported_hidden(o)
+            for cand in mesh_empties_by_parent.get(pptr, ()):
+                cptr = cand.as_pointer()
+                if cptr in paired_curve_by_mesh_ptr:
+                    continue
+                m_def = cand.get("sketchup_definition") or collection_base_name(cand.instance_collection)
+                if m_def != c_def:
+                    continue
+                if c_guid and cand.get("sketchup_guid") and cand.get("sketchup_guid") != c_guid:
+                    continue
+                if layer_of(cand) != c_layer or is_exported_hidden(cand) != c_hid:
+                    continue
+                if _same_skp_world(cand, o):
+                    paired_curve_by_mesh_ptr[cptr] = o
+                    consumed_curve_ptrs.add(o.as_pointer())
+                    break
+            continue
+
+        # (b) Linked-duplicates leaf component: "(lines)" MESH parented directly under its face MESH
+        if (
+            o.type == "MESH"
+            and o.data is not None
+            and o.parent is not None
+            and o.parent.as_pointer() in active_ptrs
+            and is_linked_component_mesh(o.parent)
+            and len(o.data.polygons) == 0
+            and len(o.data.edges) > 0
+            and o.get("openskp_zup_frame", False)
+            and _is_lines_name(o.data.name)
+        ):
+            mobj = o.parent
+            mptr = mobj.as_pointer()
+            if (
+                mptr not in paired_curve_by_mesh_ptr
+                and layer_of(o) == layer_of(mobj)
+                and is_exported_hidden(o) == is_exported_hidden(mobj)
+                and _is_identity_matrix(_parent_relative_blender_matrix(mobj, o), radius_in=1.0)
+            ):
+                paired_curve_by_mesh_ptr[mptr] = o
+                consumed_curve_ptrs.add(o.as_pointer())
+            continue
+
+        # (c) Linked-duplicates leaf group: "(lines)" group MESH sibling of face group MESH
+        if (
+            o.type == "MESH"
+            and o.data is not None
+            and o.get("sketchup_is_group", False)
+            and not o.get("sketchup_own_geometry", False)
+            and len(o.data.polygons) == 0
+            and len(o.data.edges) > 0
+        ):
+            pptr = o.parent.as_pointer() if o.parent is not None else None
+            c_def = o.get("sketchup_definition")
+            c_guid = o.get("sketchup_guid")
+            c_layer = layer_of(o)
+            c_hid = is_exported_hidden(o)
+            for cand in group_meshes_by_parent.get(pptr, ()):
+                cptr = cand.as_pointer()
+                if cptr in paired_curve_by_mesh_ptr:
+                    continue
+                if c_def and cand.get("sketchup_definition") and cand.get("sketchup_definition") != c_def:
+                    continue
+                if c_guid and cand.get("sketchup_guid") and cand.get("sketchup_guid") != c_guid:
+                    continue
+                if layer_of(cand) != c_layer or is_exported_hidden(cand) != c_hid:
+                    continue
+                if _same_skp_world(cand, o):
+                    paired_curve_by_mesh_ptr[cptr] = o
+                    consumed_curve_ptrs.add(o.as_pointer())
+                    break
+
+    top_items = [o for o in top_items if o.as_pointer() not in consumed_curve_ptrs]
 
     # Ordered bottom-up component definitions:
     # def_key -> {"base_name": str, "name": str, "faces": [(pts, spec, lname)],
+    #             "polylines": [(pts, closed, lname)],
     #             "children": [(child_key, inst_name, m3, tr, layer_name, hidden)],
     #             "max_radius_in": float}
     definitions = {}
     def_order = []
     used_def_names = set()
     coll_def_cache = {}
-    coll_faces_cache = {}
+    coll_geom_cache = {}
     coll_own_radius_cache = {}
     visiting_colls = set()
     linked_mesh_def_cache = {}
-    mesh_def_by_faces = {}
-    own_mesh_faces_cache = {}
+    mesh_def_by_geom = {}
+    own_mesh_geom_cache = {}
     own_mesh_radius_cache = {}
 
     def alloc_def_name(base_name: str) -> str:
@@ -1595,8 +2264,14 @@ def export_skp(filepath, context):
         if hint:
             return str(hint)
         if obj.get("sketchup_is_group", False):
-            return _strip_blender_dup_suffix(obj.name, all_object_names) or "Group"
-        return _strip_blender_dup_suffix(obj.data.name, all_object_names) or "Component"
+            base = _strip_blender_dup_suffix(obj.name, all_object_names)
+            if _is_lines_name(obj.name):
+                base = _strip_lines_suffix(base)
+            return base or "Group"
+        base = _strip_blender_dup_suffix(obj.data.name, all_mesh_names)
+        if _is_lines_name(obj.data.name):
+            base = _strip_lines_suffix(base)
+        return base or "Component"
 
     def _object_unmodified_specs(obj):
         mats = [slot.material for slot in obj.material_slots]
@@ -1606,58 +2281,67 @@ def export_skp(filepath, context):
         specs_key = tuple(s[0] if s is not None else None for s in specs)
         return specs, specs_key
 
-    def _local_polys_to_inch_faces(local_polys, specs, face_layer=None):
-        faces, skipped = _polys_to_faces(
-            local_polys,
-            specs,
-            lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES),
+    def _local_geom_to_inches(local_polys, local_polylines, specs, geom_layer=None):
+        to_in = lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)  # noqa: E731
+        faces, skipped = _polys_to_faces(local_polys, specs, to_in) if local_polys else ([], 0)
+        polylines = _polylines_to_inches(local_polylines, to_in) if local_polylines else []
+        return (
+            [(face, spec, geom_layer) for face, spec in faces],
+            [(pts, closed, geom_layer) for pts, closed in polylines],
+            skipped,
         )
-        return [(face, spec, face_layer) for face, spec in faces], skipped
 
-    def extract_own_mesh_faces_cached(ch, own_face_layer):
+    def extract_own_mesh_geometry_cached(ch, own_geom_layer):
         specs, specs_key = _object_unmodified_specs(ch)
-        cache_key = (ch.data.as_pointer(), specs_key, own_face_layer)
-        if cache_key in own_mesh_faces_cache:
-            return own_mesh_faces_cache[cache_key], own_mesh_radius_cache[cache_key]
-        local_polys, local_skipped, _ = _get_mesh_polys_and_materials(
+        cache_key = (ch.data.as_pointer(), specs_key, own_geom_layer)
+        if cache_key in own_mesh_geom_cache:
+            return own_mesh_geom_cache[cache_key], own_mesh_radius_cache[cache_key]
+        local_polys, local_polylines, local_skipped, _ = _get_mesh_geometry_and_materials(
             ch, depsgraph, local_mesh_cache
         )
-        faces_list, area_skipped = _local_polys_to_inch_faces(local_polys, specs, own_face_layer)
+        faces_list, polylines_list, area_skipped = _local_geom_to_inches(
+            local_polys, local_polylines, specs, own_geom_layer
+        )
         stats["faces_skipped"] += local_skipped + area_skipped
-        faces_tup = tuple(faces_list)
-        radius_in = _faces_max_radius_in(faces_tup)
-        own_mesh_faces_cache[cache_key] = faces_tup
+        geom_tup = (tuple(faces_list), tuple(polylines_list))
+        radius_in = max(_faces_max_radius_in(geom_tup[0]), _polylines_max_radius_in(geom_tup[1]))
+        own_mesh_geom_cache[cache_key] = geom_tup
         own_mesh_radius_cache[cache_key] = radius_in
-        return faces_tup, radius_in
+        return geom_tup, radius_in
 
     def resolve_linked_mesh_def(obj):
         is_group_mesh = bool(obj.get("sketchup_is_group", False))
-        has_mods = bool(obj.modifiers)
+        paired_curve = paired_curve_by_mesh_ptr.get(obj.as_pointer())
+        has_mods = bool(obj.modifiers) or bool(paired_curve and paired_curve.modifiers)
 
         if not has_mods:
             specs, specs_key = _object_unmodified_specs(obj)
-            ptr_key = (obj.data.as_pointer(), specs_key)
+            pc_ptr = paired_curve.data.as_pointer() if paired_curve is not None and paired_curve.data is not None else None
+            ptr_key = (obj.data.as_pointer(), specs_key, pc_ptr)
             if ptr_key in linked_mesh_def_cache:
                 return linked_mesh_def_cache[ptr_key]
 
-            local_polys, local_skipped, _ = _get_mesh_polys_and_materials(
+            local_polys, local_polylines, local_skipped, _ = _get_mesh_geometry_and_materials(
                 obj, depsgraph, local_mesh_cache
             )
-            if not local_polys:
-                stats["faces_skipped"] += local_skipped
-                linked_mesh_def_cache[ptr_key] = None
-                return None
-
-            faces, area_skipped = _local_polys_to_inch_faces(local_polys, specs, None)
-            if not faces:
+            faces, polylines, area_skipped = _local_geom_to_inches(local_polys, local_polylines, specs, None)
+            if paired_curve is not None:
+                _pp, pc_local_pl, _ps, _pm = _get_mesh_geometry_and_materials(
+                    paired_curve, depsgraph, local_mesh_cache
+                )
+                if pc_local_pl:
+                    to_in = lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)  # noqa: E731
+                    for pts, closed in _polylines_to_inches(pc_local_pl, to_in):
+                        polylines.append((pts, closed, None))
+            if not faces and not polylines:
                 stats["faces_skipped"] += local_skipped + area_skipped
                 linked_mesh_def_cache[ptr_key] = None
                 return None
 
             base_name = linked_mesh_base_name(obj)
             if is_group_mesh:
-                group_key = ("group_mesh", base_name, _faces_exact_key(faces))
-                existing_key = mesh_def_by_faces.get(group_key)
+                group_key = ("group_mesh", base_name, _faces_exact_key(faces), _polylines_exact_key(polylines))
+                existing_key = mesh_def_by_geom.get(group_key)
                 if existing_key is not None:
                     linked_mesh_def_cache[ptr_key] = existing_key
                     return existing_key
@@ -1668,39 +2352,48 @@ def export_skp(filepath, context):
                 "base_name": base_name,
                 "name": alloc_def_name(base_name),
                 "faces": faces,
+                "polylines": polylines,
                 "children": [],
-                "max_radius_in": _compute_def_max_radius_in(faces, [], definitions),
+                "max_radius_in": _compute_def_max_radius_in(faces, [], definitions, polylines),
             }
             def_order.append(def_key)
             linked_mesh_def_cache[ptr_key] = def_key
             if is_group_mesh:
-                mesh_def_by_faces[group_key] = def_key
+                mesh_def_by_geom[group_key] = def_key
             return def_key
 
-        local_polys, local_skipped, mats = _get_mesh_polys_and_materials(
+        local_polys, local_polylines, local_skipped, mats = _get_mesh_geometry_and_materials(
             obj, depsgraph, local_mesh_cache
         )
-        if not local_polys:
-            stats["faces_skipped"] += local_skipped
-            return None
         specs = [cached_material_spec(m) for m in mats]
         specs_key = tuple(s[0] if s is not None else None for s in specs)
-        faces, area_skipped = _local_polys_to_inch_faces(local_polys, specs, None)
-        if not faces:
+        faces, polylines, area_skipped = _local_geom_to_inches(local_polys, local_polylines, specs, None)
+        if paired_curve is not None:
+            _pp, pc_local_pl, _ps, _pm = _get_mesh_geometry_and_materials(
+                paired_curve, depsgraph, local_mesh_cache
+            )
+            if pc_local_pl:
+                to_in = lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)  # noqa: E731
+                for pts, closed in _polylines_to_inches(pc_local_pl, to_in):
+                    polylines.append((pts, closed, None))
+        if not faces and not polylines:
             stats["faces_skipped"] += local_skipped + area_skipped
             return None
 
         base_name = linked_mesh_base_name(obj)
+        pc_ptr = paired_curve.data.as_pointer() if paired_curve is not None and paired_curve.data is not None else None
         if not is_group_mesh:
-            unmod_key = linked_mesh_def_cache.get((obj.data.as_pointer(), specs_key))
-            if unmod_key is not None and _faces_exact_key(faces) == _faces_exact_key(
-                definitions[unmod_key]["faces"]
+            unmod_key = linked_mesh_def_cache.get((obj.data.as_pointer(), specs_key, pc_ptr))
+            if (
+                unmod_key is not None
+                and _faces_exact_key(faces) == _faces_exact_key(definitions[unmod_key]["faces"])
+                and _polylines_exact_key(polylines) == _polylines_exact_key(definitions[unmod_key]["polylines"])
             ):
                 return unmod_key
 
         kind = "group_mesh" if is_group_mesh else "mod_comp_mesh"
-        faces_key = (kind, base_name, _faces_exact_key(faces))
-        existing_key = mesh_def_by_faces.get(faces_key)
+        geom_key = (kind, base_name, _faces_exact_key(faces), _polylines_exact_key(polylines))
+        existing_key = mesh_def_by_geom.get(geom_key)
         if existing_key is not None:
             return existing_key
 
@@ -1710,17 +2403,20 @@ def export_skp(filepath, context):
             "base_name": base_name,
             "name": alloc_def_name(base_name),
             "faces": faces,
+            "polylines": polylines,
             "children": [],
-            "max_radius_in": _compute_def_max_radius_in(faces, [], definitions),
+            "max_radius_in": _compute_def_max_radius_in(faces, [], definitions, polylines),
         }
         def_order.append(def_key)
-        mesh_def_by_faces[faces_key] = def_key
+        mesh_def_by_geom[geom_key] = def_key
         return def_key
 
-    def flatten_collection_faces(coll, world_prefix_bl, fallback_layer, out_faces, visited=frozenset()):
-        """Bakes a collection's hierarchy into ``out_faces`` under ``world_prefix_bl``
-        (used when an instance carries a singular/zero-axis scale matrix that
-        SketchUp cannot store on a component instance)."""
+    def flatten_collection_geometry(
+        coll, world_prefix_bl, fallback_layer, out_faces, out_polylines, visited=frozenset()
+    ):
+        """Bakes a collection's hierarchy into ``out_faces`` / ``out_polylines``
+        under ``world_prefix_bl`` (used when an instance carries a singular/
+        zero-axis scale matrix that SketchUp cannot store on an instance)."""
         if coll is None or coll.name in visited:
             return 0
         next_visited = visited | {coll.name}
@@ -1731,47 +2427,56 @@ def export_skp(filepath, context):
             m_obj = world_prefix_bl @ offset_mat @ o.matrix_world
             if o.type == "MESH" and o.data is not None:
                 o_layer = layer_of(o, own_containers) or fallback_layer
-                for pts, spec in _extract_mesh_faces(
+                m_faces, m_polylines = _extract_mesh_geometry(
                     o, m_obj, stats, depsgraph, local_mesh_cache, cached_material_spec
-                ):
+                )
+                for pts, spec in m_faces:
                     out_faces.append((pts, spec, o_layer))
+                    added += 1
+                for pts, closed in m_polylines:
+                    out_polylines.append((pts, closed, o_layer))
                     added += 1
             elif _is_collection_empty(o):
                 o_layer = layer_of(o, own_containers) or fallback_layer
-                added += flatten_collection_faces(
-                    o.instance_collection, m_obj, o_layer, out_faces, next_visited
+                added += flatten_collection_geometry(
+                    o.instance_collection, m_obj, o_layer, out_faces, out_polylines, next_visited
                 )
         return added
 
-    def extract_collection_own_faces(coll):
-        if coll.name in coll_faces_cache:
-            return coll_faces_cache[coll.name]
+    def extract_collection_own_geometry(coll):
+        if coll.name in coll_geom_cache:
+            return coll_geom_cache[coll.name]
         cmat = coll_coord_matrix(coll)
         offset_mat = mathutils.Matrix.Translation(-coll.instance_offset)
         own_containers = (coll.name,)
         faces = []
+        polylines = []
         for o in coll_objects(coll):
             if o.type == "MESH" and o.data is not None:
                 m_local = cmat @ offset_mat @ o.matrix_world
-                f_layer = layer_of(o, own_containers)
-                for pts, spec in _extract_mesh_faces(
+                g_layer = layer_of(o, own_containers)
+                m_faces, m_polylines = _extract_mesh_geometry(
                     o, m_local, stats, depsgraph, local_mesh_cache, cached_material_spec
-                ):
-                    faces.append((pts, spec, f_layer))
-        coll_faces_cache[coll.name] = faces
-        coll_own_radius_cache[coll.name] = _faces_max_radius_in(faces)
-        return faces
+                )
+                for pts, spec in m_faces:
+                    faces.append((pts, spec, g_layer))
+                for pts, closed in m_polylines:
+                    polylines.append((pts, closed, g_layer))
+        coll_geom_cache[coll.name] = (faces, polylines)
+        coll_own_radius_cache[coll.name] = max(_faces_max_radius_in(faces), _polylines_max_radius_in(polylines))
+        return faces, polylines
 
     def collection_own_radius_in(coll) -> float:
         if coll.name not in coll_own_radius_cache:
-            extract_collection_own_faces(coll)
+            extract_collection_own_geometry(coll)
         return coll_own_radius_cache[coll.name]
 
-    def resolve_collection_def(coll):
+    def resolve_collection_def(coll, extra_curve_coll=None):
         if coll is None:
             return None
-        if coll.name in coll_def_cache:
-            return coll_def_cache[coll.name]
+        cache_key = (coll.name, extra_curve_coll.name if extra_curve_coll is not None else None)
+        if cache_key in coll_def_cache:
+            return coll_def_cache[cache_key]
         if coll.name in visiting_colls:
             return None
         visiting_colls.add(coll.name)
@@ -1779,7 +2484,12 @@ def export_skp(filepath, context):
             cmat = coll_coord_matrix(coll)
             offset_mat = mathutils.Matrix.Translation(-coll.instance_offset)
             own_containers = (coll.name,)
-            faces = list(extract_collection_own_faces(coll))
+            own_faces, own_polylines = extract_collection_own_geometry(coll)
+            faces = list(own_faces)
+            polylines = list(own_polylines)
+            if extra_curve_coll is not None:
+                _ef, extra_pl = extract_collection_own_geometry(extra_curve_coll)
+                polylines.extend(extra_pl)
             children = []
             for o in coll_objects(coll):
                 if _is_collection_empty(o):
@@ -1789,8 +2499,8 @@ def export_skp(filepath, context):
                     m_local = m_bl @ child_cmat_inv
                     o_layer = layer_of(o, own_containers)
                     if _try_invert(m_local) is None:
-                        flatten_collection_faces(
-                            child_coll, m_bl, o_layer, faces, frozenset({coll.name})
+                        flatten_collection_geometry(
+                            child_coll, m_bl, o_layer, faces, polylines, frozenset({coll.name})
                         )
                         continue
                     child_key = resolve_collection_def(child_coll)
@@ -1807,20 +2517,21 @@ def export_skp(filepath, context):
                         o_layer,
                         False,
                     ))
-            if not faces and not children:
-                coll_def_cache[coll.name] = None
+            if not faces and not polylines and not children:
+                coll_def_cache[cache_key] = None
                 return None
             base_name = collection_base_name(coll)
-            def_key = ("coll", coll.name)
+            def_key = ("coll", cache_key)
             definitions[def_key] = {
                 "base_name": base_name,
                 "name": alloc_def_name(base_name),
                 "faces": faces,
+                "polylines": polylines,
                 "children": children,
-                "max_radius_in": _compute_def_max_radius_in(faces, children, definitions),
+                "max_radius_in": _compute_def_max_radius_in(faces, children, definitions, polylines),
             }
             def_order.append(def_key)
-            coll_def_cache[coll.name] = def_key
+            coll_def_cache[cache_key] = def_key
             return def_key
         finally:
             visiting_colls.discard(coll.name)
@@ -1854,10 +2565,10 @@ def export_skp(filepath, context):
         own_r = collection_own_radius_in(ch.instance_collection)
         return _is_identity_matrix(relative_skp_matrix(grp_obj, ch), radius_in=own_r)
 
-    def flatten_group_subtree(grp_obj, prefix_to_grp_bl, fallback_layer, out_faces):
-        """Flattens ``grp_obj``'s active subtree into ``out_faces`` using
-        ``prefix_to_grp_bl``, walking through inactive intermediate group
-        Empties so active descendants below them are preserved."""
+    def flatten_group_subtree(grp_obj, prefix_to_grp_bl, fallback_layer, out_faces, out_polylines):
+        """Flattens ``grp_obj``'s active subtree into ``out_faces`` /
+        ``out_polylines`` using ``prefix_to_grp_bl``, walking through inactive
+        intermediate group Empties so active descendants below them are preserved."""
         added = 0
 
         def walk_sub(parent_obj):
@@ -1869,21 +2580,25 @@ def export_skp(filepath, context):
                         continue
                     m_ch_bl = prefix_to_grp_bl @ _parent_relative_blender_matrix(grp_obj, ch)
                     added += flatten_group_subtree(
-                        ch, m_ch_bl, layer_of(ch) or fallback_layer, out_faces
+                        ch, m_ch_bl, layer_of(ch) or fallback_layer, out_faces, out_polylines
                     )
                     continue
                 if ch.as_pointer() in active_ptrs:
                     m_ch_bl = prefix_to_grp_bl @ _parent_relative_blender_matrix(grp_obj, ch)
                     ch_layer = layer_of(ch) or fallback_layer
                     if ch.type == "MESH" and ch.data is not None:
-                        for pts, spec in _extract_mesh_faces(
+                        m_faces, m_polylines = _extract_mesh_geometry(
                             ch, m_ch_bl, stats, depsgraph, local_mesh_cache, cached_material_spec
-                        ):
+                        )
+                        for pts, spec in m_faces:
                             out_faces.append((pts, spec, ch_layer))
                             added += 1
+                        for pts, closed in m_polylines:
+                            out_polylines.append((pts, closed, ch_layer))
+                            added += 1
                     elif _is_collection_empty(ch):
-                        added += flatten_collection_faces(
-                            ch.instance_collection, m_ch_bl, ch_layer, out_faces
+                        added += flatten_collection_geometry(
+                            ch.instance_collection, m_ch_bl, ch_layer, out_faces, out_polylines
                         )
                 walk_sub(ch)
 
@@ -1898,11 +2613,13 @@ def export_skp(filepath, context):
         grp_layer = layer_of(grp_obj)
 
         faces = []
+        polylines = []
         children = []
-        claimed_own_mesh = False
+        claimed_own_faces = False
+        claimed_own_lines = False
 
         def walk_group_children(parent_obj):
-            nonlocal claimed_own_mesh
+            nonlocal claimed_own_faces, claimed_own_lines
             for ch in children_of(parent_obj):
                 if _is_group_empty(ch):
                     if ch.as_pointer() not in active_ptrs:
@@ -1912,7 +2629,7 @@ def export_skp(filepath, context):
                     ch_layer = layer_of(ch)
                     if _try_invert(m_rel) is None:
                         m_rel_bl = relative_mesh_matrix(grp_obj, ch)
-                        flatten_group_subtree(ch, m_rel_bl, ch_layer, faces)
+                        flatten_group_subtree(ch, m_rel_bl, ch_layer, faces, polylines)
                         continue
                     child_key = resolve_group_def(ch)
                     if child_key is None:
@@ -1929,28 +2646,44 @@ def export_skp(filepath, context):
                     ))
                     continue
 
+                if ch.as_pointer() in consumed_curve_ptrs:
+                    walk_group_children(ch)
+                    continue
+
                 if ch.as_pointer() in active_ptrs:
-                    if not claimed_own_mesh and is_own_geometry_child(grp_obj, ch, def_base_name):
-                        own_faces = extract_collection_own_faces(ch.instance_collection)
-                        if own_faces:
-                            faces.extend(own_faces)
-                            claimed_own_mesh = True
-                        walk_group_children(ch)
-                        continue
                     if is_own_geometry_child(grp_obj, ch, def_base_name):
-                        # Curve-only "(lines)" own child: 0 faces, skip instance creation.
-                        walk_group_children(ch)
-                        continue
+                        is_lines_ch = _is_lines_name(ch.instance_collection.name)
+                        if (is_lines_ch and not claimed_own_lines) or (not is_lines_ch and not claimed_own_faces):
+                            own_faces, own_polylines = extract_collection_own_geometry(ch.instance_collection)
+                            if own_faces:
+                                faces.extend(own_faces)
+                                claimed_own_faces = True
+                            if own_polylines:
+                                polylines.extend(own_polylines)
+                                claimed_own_lines = True
+                            walk_group_children(ch)
+                            continue
+                        if is_lines_ch:
+                            walk_group_children(ch)
+                            continue
 
                     if _is_collection_empty(ch):
                         child_coll = ch.instance_collection
+                        paired_c = paired_curve_by_mesh_ptr.get(ch.as_pointer())
                         m_rel = relative_skp_matrix(grp_obj, ch)
                         ch_layer = layer_of(ch)
                         if _try_invert(m_rel) is None:
                             m_rel_bl = relative_mesh_matrix(grp_obj, ch)
-                            flatten_collection_faces(child_coll, m_rel_bl, ch_layer, faces)
+                            flatten_collection_geometry(child_coll, m_rel_bl, ch_layer, faces, polylines)
+                            if paired_c is not None:
+                                flatten_collection_geometry(
+                                    paired_c.instance_collection, m_rel_bl, ch_layer, faces, polylines
+                                )
                         else:
-                            child_key = resolve_collection_def(child_coll)
+                            child_key = resolve_collection_def(
+                                child_coll,
+                                extra_curve_coll=paired_c.instance_collection if paired_c is not None else None,
+                            )
                             if child_key is not None:
                                 m3, tr = _matrix_to_skp_args(m_rel)
                                 child_base = definitions[child_key]["base_name"]
@@ -1969,30 +2702,49 @@ def export_skp(filepath, context):
                         if ch.data is not None:
                             m_rel = relative_mesh_matrix(grp_obj, ch)
                             ch_layer = layer_of(ch)
-                            own_face_layer = None if ch_layer == grp_layer else ch_layer
+                            own_geom_layer = None if ch_layer == grp_layer else ch_layer
                             if not ch.modifiers:
-                                own_faces_tup, own_r = extract_own_mesh_faces_cached(ch, own_face_layer)
+                                (own_faces_tup, own_pl_tup), own_r = extract_own_mesh_geometry_cached(
+                                    ch, own_geom_layer
+                                )
                                 if _is_identity_matrix(m_rel, radius_in=own_r):
                                     faces.extend(own_faces_tup)
+                                    polylines.extend(own_pl_tup)
                                 else:
-                                    for pts, spec in _extract_mesh_faces(
+                                    m_faces, m_pl = _extract_mesh_geometry(
                                         ch, m_rel, stats, depsgraph, local_mesh_cache, cached_material_spec
-                                    ):
-                                        faces.append((pts, spec, own_face_layer))
+                                    )
+                                    for pts, spec in m_faces:
+                                        faces.append((pts, spec, own_geom_layer))
+                                    for pts, closed in m_pl:
+                                        polylines.append((pts, closed, own_geom_layer))
                             else:
-                                for pts, spec in _extract_mesh_faces(
+                                m_faces, m_pl = _extract_mesh_geometry(
                                     ch, m_rel, stats, depsgraph, local_mesh_cache, cached_material_spec
-                                ):
-                                    faces.append((pts, spec, own_face_layer))
+                                )
+                                for pts, spec in m_faces:
+                                    faces.append((pts, spec, own_geom_layer))
+                                for pts, closed in m_pl:
+                                    polylines.append((pts, closed, own_geom_layer))
                     elif is_linked_component_mesh(ch):
+                        paired_c = paired_curve_by_mesh_ptr.get(ch.as_pointer())
                         m_rel = relative_skp_matrix(grp_obj, ch)
                         ch_layer = layer_of(ch)
                         if _try_invert(m_rel) is None:
                             m_rel_bl = relative_mesh_matrix(grp_obj, ch)
-                            for pts, spec in _extract_mesh_faces(
+                            m_faces, m_pl = _extract_mesh_geometry(
                                 ch, m_rel_bl, stats, depsgraph, local_mesh_cache, cached_material_spec
-                            ):
+                            )
+                            for pts, spec in m_faces:
                                 faces.append((pts, spec, ch_layer))
+                            for pts, closed in m_pl:
+                                polylines.append((pts, closed, ch_layer))
+                            if paired_c is not None:
+                                _pf, pc_pl = _extract_mesh_geometry(
+                                    paired_c, m_rel_bl, stats, depsgraph, local_mesh_cache, cached_material_spec
+                                )
+                                for pts, closed in pc_pl:
+                                    polylines.append((pts, closed, ch_layer))
                         else:
                             child_key = resolve_linked_mesh_def(ch)
                             if child_key is not None:
@@ -2011,23 +2763,28 @@ def export_skp(filepath, context):
                     elif ch.type == "MESH" and ch.data is not None:
                         m_rel = relative_mesh_matrix(grp_obj, ch)
                         ch_layer = layer_of(ch)
-                        for pts, spec in _extract_mesh_faces(
+                        m_faces, m_pl = _extract_mesh_geometry(
                             ch, m_rel, stats, depsgraph, local_mesh_cache, cached_material_spec
-                        ):
+                        )
+                        for pts, spec in m_faces:
                             faces.append((pts, spec, ch_layer))
+                        for pts, closed in m_pl:
+                            polylines.append((pts, closed, ch_layer))
 
                 walk_group_children(ch)
 
         walk_group_children(grp_obj)
 
-        if not faces and not children:
+        if not faces and not polylines and not children:
             return None
 
-        bucket_key = (def_base_name, len(faces), len(children))
+        bucket_key = (def_base_name, len(faces), len(polylines), len(children))
         for existing_key in group_defs_by_bucket.get(bucket_key, ()):
             edef = definitions[existing_key]
-            if _faces_approx_equal(faces, edef["faces"]) and _children_approx_equal(
-                children, edef["children"], definitions
+            if (
+                _faces_approx_equal(faces, edef["faces"])
+                and _polylines_approx_equal(polylines, edef["polylines"])
+                and _children_approx_equal(children, edef["children"], definitions)
             ):
                 return existing_key
 
@@ -2036,40 +2793,62 @@ def export_skp(filepath, context):
             "base_name": def_base_name,
             "name": alloc_def_name(def_base_name),
             "faces": faces,
+            "polylines": polylines,
             "children": children,
-            "max_radius_in": _compute_def_max_radius_in(faces, children, definitions),
+            "max_radius_in": _compute_def_max_radius_in(faces, children, definitions, polylines),
         }
         def_order.append(def_key)
         group_defs_by_bucket.setdefault(bucket_key, []).append(def_key)
         return def_key
 
-    # Count how many top-level Empties reference each ROOT_MODEL mesh collection
-    # so a single unmoved ROOT_MODEL Empty from import_skp exports as loose root faces.
+    # Count how many top-level Empties reference each ROOT_MODEL mesh or lines
+    # collection so a single unmoved ROOT_MODEL Empty from import_skp exports
+    # as loose root geometry.
     root_model_top_empties = [
         o for o in top_items
         if _is_collection_empty(o)
         and o.instance_collection.name in source_collections
+        and not _is_lines_name(o.instance_collection.name)
         and collection_base_name(o.instance_collection) == "ROOT_MODEL"
-        and bool(extract_collection_own_faces(o.instance_collection))
+        and bool(extract_collection_own_geometry(o.instance_collection)[0])
+    ]
+    root_model_curve_empties = [
+        o for o in top_items
+        if _is_collection_empty(o)
+        and o.instance_collection.name in source_collections
+        and _is_lines_name(o.instance_collection.name)
+        and collection_base_name(o.instance_collection) == "ROOT_MODEL"
+        and bool(extract_collection_own_geometry(o.instance_collection)[1])
     ]
 
-    root_faces = []       # [(pts, mat_spec, layer_name)]
-    hidden_root_faces = []  # the same, for placements hidden by SketchUp's Hide
-    root_instances = []   # [(def_key, inst_name, m3, tr, layer_name, hidden)]
+    root_faces = []             # [(pts, mat_spec, layer_name)]
+    hidden_root_faces = []      # the same, for placements hidden by SketchUp's Hide
+    root_polylines = []         # [(pts, closed, layer_name)]
+    hidden_root_polylines = []  # the same, for placements hidden by SketchUp's Hide
+    root_instances = []         # [(def_key, inst_name, m3, tr, layer_name, hidden)]
 
     for obj in top_items:
         obj_hidden = is_exported_hidden(obj)
         obj_root_faces = hidden_root_faces if obj_hidden else root_faces
+        obj_root_polylines = hidden_root_polylines if obj_hidden else root_polylines
         if is_linked_component_mesh(obj):
+            paired_c = paired_curve_by_mesh_ptr.get(obj.as_pointer())
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
             if _try_invert(m_skp) is None:
-                obj_faces = _extract_mesh_faces(
+                obj_faces, obj_pl = _extract_mesh_geometry(
                     obj, obj.matrix_world, stats, depsgraph, local_mesh_cache, cached_material_spec
                 )
-                if obj_faces:
+                if paired_c is not None:
+                    _pf, pc_pl = _extract_mesh_geometry(
+                        paired_c, paired_c.matrix_world, stats, depsgraph, local_mesh_cache, cached_material_spec
+                    )
+                    obj_pl.extend(pc_pl)
+                if obj_faces or obj_pl:
                     for pts, spec in obj_faces:
                         obj_root_faces.append((pts, spec, obj_layer))
+                    for pts, closed in obj_pl:
+                        obj_root_polylines.append((pts, closed, obj_layer))
                     stats["objects_exported"] += 1
                 else:
                     stats["objects_skipped"] += 1
@@ -2091,21 +2870,26 @@ def export_skp(filepath, context):
             ))
             stats["objects_exported"] += 1
         elif obj.type == "MESH":
-            if obj.data is None or (not obj.modifiers and len(obj.data.polygons) == 0):
+            if obj.data is None or (
+                not obj.modifiers and len(obj.data.polygons) == 0 and len(obj.data.edges) == 0
+            ):
                 stats["objects_skipped"] += 1
                 continue
-            obj_faces = _extract_mesh_faces(
+            obj_faces, obj_pl = _extract_mesh_geometry(
                 obj, obj.matrix_world, stats, depsgraph, local_mesh_cache, cached_material_spec
             )
-            if not obj_faces and len(obj.data.polygons) == 0:
+            if not obj_faces and not obj_pl and len(obj.data.polygons) == 0:
                 stats["objects_skipped"] += 1
                 continue
             obj_layer = layer_of(obj)
             for pts, spec in obj_faces:
                 obj_root_faces.append((pts, spec, obj_layer))
+            for pts, closed in obj_pl:
+                obj_root_polylines.append((pts, closed, obj_layer))
             stats["objects_exported"] += 1
         elif _is_collection_empty(obj):
             coll = obj.instance_collection
+            paired_c = paired_curve_by_mesh_ptr.get(obj.as_pointer())
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
             if (
@@ -2114,24 +2898,52 @@ def export_skp(filepath, context):
                 and obj_layer is None
                 and _is_identity_matrix(m_skp, radius_in=collection_own_radius_in(coll))
             ):
-                own_faces = extract_collection_own_faces(coll)
-                if not own_faces:
+                own_faces, own_pl = extract_collection_own_geometry(coll)
+                if not own_faces and not own_pl:
                     stats["objects_skipped"] += 1
                     continue
                 for pts, spec, f_layer in own_faces:
                     obj_root_faces.append((pts, spec, f_layer))
+                for pts, closed, p_layer in own_pl:
+                    obj_root_polylines.append((pts, closed, p_layer))
+                stats["objects_exported"] += 1
+                continue
+            if (
+                len(root_model_curve_empties) == 1
+                and obj is root_model_curve_empties[0]
+                and _is_identity_matrix(m_skp, radius_in=collection_own_radius_in(coll))
+            ):
+                _of, own_pl = extract_collection_own_geometry(coll)
+                if not own_pl:
+                    stats["objects_skipped"] += 1
+                    continue
+                for pts, closed, p_layer in own_pl:
+                    obj_root_polylines.append((pts, closed, p_layer or obj_layer))
                 stats["objects_exported"] += 1
                 continue
 
             if _try_invert(m_skp) is None:
-                added = flatten_collection_faces(coll, obj.matrix_world, obj_layer, obj_root_faces)
+                added = flatten_collection_geometry(
+                    coll, obj.matrix_world, obj_layer, obj_root_faces, obj_root_polylines
+                )
+                if paired_c is not None:
+                    added += flatten_collection_geometry(
+                        paired_c.instance_collection,
+                        paired_c.matrix_world,
+                        obj_layer,
+                        obj_root_faces,
+                        obj_root_polylines,
+                    )
                 if added > 0:
                     stats["objects_exported"] += 1
                 else:
                     stats["objects_skipped"] += 1
                 continue
 
-            def_key = resolve_collection_def(coll)
+            def_key = resolve_collection_def(
+                coll,
+                extra_curve_coll=paired_c.instance_collection if paired_c is not None else None,
+            )
             if def_key is None:
                 stats["objects_skipped"] += 1
                 continue
@@ -2151,7 +2963,9 @@ def export_skp(filepath, context):
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
             if _try_invert(m_skp) is None:
-                added = flatten_group_subtree(obj, obj.matrix_world, obj_layer, obj_root_faces)
+                added = flatten_group_subtree(
+                    obj, obj.matrix_world, obj_layer, obj_root_faces, obj_root_polylines
+                )
                 if added > 0:
                     stats["objects_exported"] += 1
                 else:
@@ -2205,10 +3019,16 @@ def export_skp(filepath, context):
     tile_size_by_key = {}
     for faces in [definitions[dk]["faces"] for dk in ordered_defs] + [root_faces, hidden_root_faces]:
         for face, spec, _lname in faces:
-            if spec and spec[4] is not None and spec[0] not in tile_size_by_key and getattr(face, "uv", None):
-                size = _tile_size_from_pins(face.uv)
-                if size:
-                    tile_size_by_key[spec[0]] = size
+            if spec is None:
+                continue
+            for side, pins in (
+                (spec.front, getattr(face, "uv", None)),
+                (spec.back, getattr(face, "back_uv", None)),
+            ):
+                if side is not None and side.image_name is not None and side.key not in tile_size_by_key and pins:
+                    size = _tile_size_from_pins(pins)
+                    if size:
+                        tile_size_by_key[side.key] = size
 
     def texture_bytes(image_name):
         if image_name not in image_bytes_cache:
@@ -2216,10 +3036,10 @@ def export_skp(filepath, context):
             image_bytes_cache[image_name] = _image_bytes(image) if image is not None else None
         return image_bytes_cache[image_name]
 
-    def ensure_material(spec):
-        if spec is None:
+    def ensure_material(side):
+        if side is None:
             return None
-        mkey, mname, rgba, opacity, tex, _on_back = spec
+        mkey, mname, rgba, opacity, image_name = side
         if mkey not in material_handle_by_key:
             unique_mname = mname or "Material"
             if unique_mname in used_mat_names:
@@ -2229,7 +3049,7 @@ def export_skp(filepath, context):
                 unique_mname = f"{unique_mname}_{idx}"
             used_mat_names.add(unique_mname)
             handle = None
-            data = texture_bytes(tex.image_name) if tex is not None else None
+            data = texture_bytes(image_name) if image_name is not None else None
             if data:
                 size = tile_size_by_key.get(mkey) or (None, None)
                 try:
@@ -2246,26 +3066,32 @@ def export_skp(filepath, context):
 
     for dk in ordered_defs:
         for _pts, spec, _lname in definitions[dk]["faces"]:
-            ensure_material(spec)
+            if spec is not None:
+                ensure_material(spec.front)
+                ensure_material(spec.back)
     for _pts, spec, _layer_name in root_faces + hidden_root_faces:
-        ensure_material(spec)
+        if spec is not None:
+            ensure_material(spec.front)
+            ensure_material(spec.back)
 
     def write_face(target, face, spec, layer, hidden=False):
         """Writes ``face``; when the writer refuses it, the faces it was
         merged from, so a merge never costs geometry."""
-        mkey = spec[0] if spec else None
-        on_back = bool(spec) and spec[5]
-        handle = material_handle_by_key.get(mkey) if spec else None
-        uv = getattr(face, "uv", None) if mkey in textured_keys else None
+        front = spec.front if spec is not None else None
+        back = spec.back if spec is not None else None
+        front_handle = material_handle_by_key.get(front.key) if front is not None else None
+        back_handle = material_handle_by_key.get(back.key) if back is not None else None
+        front_uv = getattr(face, "uv", None) if (front is not None and front.key in textured_keys) else None
+        back_uv = getattr(face, "back_uv", None) if (back is not None and back.key in textured_keys) else None
         try:
             target.add_face(
                 list(face),
-                material=None if on_back else handle,
-                back_material=handle if on_back else None,
+                material=front_handle,
+                back_material=back_handle,
                 layer=layer,
                 hidden=hidden,
-                front_uv=None if on_back else uv,
-                back_uv=uv if on_back else None,
+                front_uv=front_uv,
+                back_uv=back_uv,
                 holes=[list(h) for h in getattr(face, "holes", ())],
             )
             stats["faces_written"] += 1
@@ -2277,10 +3103,18 @@ def export_skp(filepath, context):
             for part in parts:
                 write_face(target, part, spec, layer, hidden)
             return
-        if uv is not None:
+        if front_uv is not None or back_uv is not None:
             write_face(target, _SkpFace(face), spec, layer, hidden)
             return
         stats["faces_skipped"] += 1
+
+    def write_polyline(target, pts, closed, layer, hidden=False):
+        if len(pts) < 2:
+            return
+        try:
+            target.add_polyline(pts, closed=closed, hidden_edges=hidden, layer=layer)
+        except Exception:  # noqa: BLE001
+            pass
 
     layer_handle_by_name = {}
 
@@ -2294,12 +3128,19 @@ def export_skp(filepath, context):
     for dk in ordered_defs:
         for _pts, _spec, lname in definitions[dk]["faces"]:
             ensure_layer(lname)
+        for _pts, _closed, lname in definitions[dk]["polylines"]:
+            ensure_layer(lname)
         for _ck, _iname, _m3, _tr, lname, _hidden in definitions[dk]["children"]:
             ensure_layer(lname)
     for _pts, _spec, lname in root_faces + hidden_root_faces:
         ensure_layer(lname)
+    for _pts, _closed, lname in root_polylines + hidden_root_polylines:
+        ensure_layer(lname)
     for _dk, _iname, _m3, _tr, lname, _hidden in root_instances:
         ensure_layer(lname)
+    for *_scene_fields, hidden_names in scene_specs:
+        for lname in hidden_names:
+            ensure_layer(lname)
 
     def_handles = {}
     for dk in ordered_defs:
@@ -2307,6 +3148,8 @@ def export_skp(filepath, context):
         with builder.add_component_definition(dinfo["name"]) as comp:
             for face, spec, lname in dinfo["faces"]:
                 write_face(comp, face, spec, layer_handle_by_name.get(lname) if lname else None)
+            for pts, closed, lname in dinfo["polylines"]:
+                write_polyline(comp, pts, closed, layer_handle_by_name.get(lname) if lname else None)
             for child_key, inst_name, m3, tr, lname, hidden in dinfo["children"]:
                 comp.add_instance(
                     def_handles[child_key],
@@ -2324,6 +3167,10 @@ def export_skp(filepath, context):
         for face, spec, lname in faces:
             write_face(builder, face, spec, layer_handle_by_name.get(lname) if lname else None, hidden)
 
+    for polylines, hidden in ((root_polylines, False), (hidden_root_polylines, True)):
+        for pts, closed, lname in polylines:
+            write_polyline(builder, pts, closed, layer_handle_by_name.get(lname) if lname else None, hidden)
+
     for dk, inst_name, m3, tr, lname, hidden in root_instances:
         builder.add_instance(
             def_handles[dk],
@@ -2334,6 +3181,33 @@ def export_skp(filepath, context):
             hidden=hidden,
         )
         stats["instances_written"] += 1
+
+    used_scene_names = set()
+    for raw_name, eye_in, target_in, up_tup, perspective, fov_deg, ortho_h_in, hidden_names in scene_specs:
+        base_sname = _truncate_utf16(raw_name, 240) or "Scene"
+        sname = base_sname
+        if sname in used_scene_names:
+            idx = 1
+            while f"{base_sname}_{idx}" in used_scene_names:
+                idx += 1
+            sname = f"{base_sname}_{idx}"
+        used_scene_names.add(sname)
+        hidden_handles = [
+            layer_handle_by_name[ln] for ln in hidden_names if ln in layer_handle_by_name
+        ]
+        try:
+            builder.add_scene(
+                sname,
+                eye_in,
+                target_in,
+                up_tup,
+                perspective=perspective,
+                fov=fov_deg,
+                ortho_height=ortho_h_in,
+                hidden_layers=hidden_handles,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     stats["materials_written"] = len(material_handle_by_key)
     stats["layers_written"] = len(layer_handle_by_name)

@@ -10,7 +10,7 @@ without SketchUp installed. Built on [OpenSKP](https://github.com/iamahsanmehmoo
 an open-source (MIT) reader and writer for the SketchUp file format.
 Everything it needs is bundled, so it works offline right after you install it.
 
-- **Import** SketchUp 2021+ files and classic files from SketchUp 4 to 2020:
+- **Import** SketchUp 2021+ files and classic files from SketchUp 3 to 2020:
   geometry, components and groups, materials and textures, tags, scenes, and
   optionally texts and dimensions.
 - **Export** meshes, collection instances and materials to a `.skp` file that
@@ -111,13 +111,13 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 | | Import | Export |
 |---|---|---|
 | **Faces** | Triangulated meshes, with holes cut correctly. Shared vertices are welded; UV seams are kept. SketchUp's own edges are marked (see [below](#exporting)). | Each SketchUp face is written back whole, holes included. Planar polygons stay whole; only non-planar ones are triangulated. |
-| **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Not exported |
+| **Edges and curves** (lines not on a face) | Loose-edge mesh objects | Loose edges and curves are written as SketchUp polylines in their component and on their tag (face edges are not duplicated) |
 | **Components and groups** | Collection instances, or linked duplicates; with the hierarchy as Empties | Collection instances, linked duplicates and imported hierarchy Empties become SketchUp components and instances, with position, rotation, scale and mirroring |
 | **Materials** (colour and opacity) | One material per SketchUp material, named after it, built on a shared shader node group | One SketchUp material per Blender material, including edits you make in the node group |
 | **Textures** | The image is packed into the `.blend`, with UVs. Colorized textures are tinted. | The image itself, placed by the UVs. Colorized (tinted) textures are written as their average colour |
-| **Front and back paint** | Both sides, in one `Front \| Back` material | One side: the painted one, or the front when both are |
+| **Front and back paint** | Both sides, in one `Front \| Back` material | Both sides, including separate front and back textures and UVs |
 | **Tags** (layers) | One collection per tag; hidden tags import hidden | Each object's collection becomes its tag |
-| **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Not exported |
+| **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Cameras in a `Scenes` collection become SketchUp scenes, with position, direction, up vector, projection, FOV and order |
 | **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Not exported |
 | **Modifiers** | | Active modifiers, including Geometry Nodes, are applied |
 | **Units** | Inches to metres | Metres to inches |
@@ -189,8 +189,9 @@ A few details:
 - **Hidden groups and components** (SketchUp's *Hide*) import hidden in
   viewports and renders, together with everything inside them; the hidden
   placement itself carries a `sketchup_hidden` property. Hidden faces are left
-  out. Export writes the placement back hidden, with what is inside it, while
-  it is still hidden in Blender; show it again and it is exported shown.
+  out, and so are lines hidden in SketchUp. Export writes the placement back
+  hidden, with what is inside it, while it is still hidden in Blender; show it
+  again and it is exported shown.
 - **Scenes** become cameras in a `Scenes` collection, named after the scene
   tabs. Scenes that don't save a camera position (tag-only or shadow-only
   scenes) are skipped.
@@ -234,24 +235,26 @@ A few details:
   PNG), placed on each face by the mesh's UVs, at the tile size the faces
   show it. A colorized texture, or a colour built from other nodes, is
   written as one colour.
+- **Scenes:** visible cameras in a `Scenes` collection become SketchUp scene
+  tabs in collection order, keeping perspective or parallel projection, field
+  of view or orthographic height, and camera orientation.
 - **File version:** SketchUp 2017 format, which opens in SketchUp 2017 and
   every later version.
 
 ## Limitations
 
-**Export doesn't write yet:** the back paint of faces painted on both sides
-(the front is written), SketchUp's colorize tint (a tinted texture is
-written as its average colour), soft and smooth edges, scenes, texts and
-dimensions, and loose edges.
+**Export:**
+
+- Doesn't write yet: SketchUp's colorize tint (a tinted texture is written as
+  its average colour), soft and smooth edges, and texts and dimensions.
+- Separate loose lines that meet end to end in Blender are written as one
+  SketchUp curve, because Blender doesn't record which lines were a curve.
 
 **Import:**
 
 - Per-face tag colours inside one mesh, and SketchUp's *Color by Tag* style
   setting, aren't applied yet.
 - GIF textures are left out (see [Materials](#materials)).
-- Files from SketchUp 3, and one SketchUp 5 file seen in the wild, aren't
-  read yet; see OpenSKP's
-  [version notes](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support).
 - Speed on very large production files hasn't been measured yet.
 
 ## Compatibility
@@ -265,7 +268,7 @@ dimensions, and loose edges.
 - **Interface language:** any. Before 0.5.0, importing with Blender's
   interface in a language other than English could fail
   ([#47](https://github.com/iamahsanmehmood/blender-openskp/issues/47)).
-- **OpenSKP:** the add-on bundles OpenSKP 1.8.0.
+- **OpenSKP:** the add-on bundles OpenSKP 1.10.0.
 
 ## Troubleshooting
 

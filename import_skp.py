@@ -170,7 +170,7 @@ _UNLOADABLE_TEXTURES = {"image/gif": "GIF"}
 
 # The parsed file's definitions while an import runs, so each mesh can mark
 # which of its edges are real SketchUp edges (see _sketchup_edge_keys).
-_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False, "has_shadow_flags": False}
+_EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": False}
 
 # Boolean edge attribute: True on mesh edges that are edges in SketchUp, False
 # on the ones triangulation added. The exporter joins triangles back into one
@@ -178,16 +178,17 @@ _EDGE_SOURCE = {"defs": None, "cache": {}, "diag_cache": {}, "preserve_quads": F
 SKETCHUP_EDGE_ATTRIBUTE = "sketchup_edge"
 
 
-def _sketchup_edge_keys(definition_id, zup_vertices):
+def _sketchup_edge_keys(definition_id, zup_vertices, origin=(0.0, 0.0, 0.0)):
     """The SketchUp edges of a definition's faces, as ``frozenset`` pairs of
     the exact float32 positions its mesh vertices get (the same conversion
     openskp applies to a scene's positions: inches to metres, glTF Y-up,
-    then Blender Z-up when ``zup_vertices``). ``None`` when the parsed file
-    isn't available."""
+    relative to the resource's ``origin``, then Blender Z-up when
+    ``zup_vertices``). ``None`` when the parsed file isn't available."""
     defs = _EDGE_SOURCE["defs"]
     if defs is None:
         return None
-    key = (definition_id, bool(zup_vertices))
+    origin = tuple(origin)
+    key = (definition_id, bool(zup_vertices), origin)
     cache = _EDGE_SOURCE["cache"]
     diag_cache = _EDGE_SOURCE["diag_cache"]
     want_diags = _EDGE_SOURCE["preserve_quads"]
@@ -209,9 +210,9 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
         p = position.get(vid)
         if p is None:
             v = builder.vertices[vid]
-            f32[0] = v[0] * _INCH_TO_M
-            f32[1] = v[2] * _INCH_TO_M
-            f32[2] = -v[1] * _INCH_TO_M
+            f32[0] = v[0] * _INCH_TO_M - origin[0]
+            f32[1] = v[2] * _INCH_TO_M - origin[1]
+            f32[2] = -v[1] * _INCH_TO_M - origin[2]
             x, y, z = f32
             p = position[vid] = (x, -z, y) if zup_vertices else (x, y, z)
         return p
@@ -235,14 +236,13 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
                             pair = frozenset((a, b))
                             if pair not in keys:
                                 diag_keys.add(pair)
-            if _EDGE_SOURCE["has_shadow_flags"]:
-                edge_flags = getattr(builder, "edge_flags", None) or {}
-                for eid, (v1, v2) in builder.edges.items():
-                    if v1 in builder.vertices and v2 in builder.vertices:
-                        flags = edge_flags.get(eid, 0x02)
-                        # VFF edge_flags: soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0).
-                        if (flags & 0x1A) == 0x18:
-                            diag_keys.add(frozenset((pos(v1), pos(v2))))
+            edge_flags = getattr(builder, "edge_flags", None) or {}
+            for eid, (v1, v2) in builder.edges.items():
+                if v1 in builder.vertices and v2 in builder.vertices:
+                    flags = edge_flags.get(eid, 0x02)
+                    # soft (0x08) + smooth (0x10) + cast shadows off (0x02 == 0)
+                    if (flags & 0x1A) == 0x18:
+                        diag_keys.add(frozenset((pos(v1), pos(v2))))
     except Exception:  # noqa: BLE001
         keys = None
         diag_keys = None
@@ -252,12 +252,12 @@ def _sketchup_edge_keys(definition_id, zup_vertices):
     return keys
 
 
-def _quad_diagonal_keys(definition_id, zup_vertices):
+def _quad_diagonal_keys(definition_id, zup_vertices, origin=(0.0, 0.0, 0.0)):
     """Diagonal edge keys to dissolve when Preserve Quads is enabled."""
     if not _EDGE_SOURCE["preserve_quads"]:
         return None
-    _sketchup_edge_keys(definition_id, zup_vertices)
-    return _EDGE_SOURCE["diag_cache"].get((definition_id, bool(zup_vertices)))
+    _sketchup_edge_keys(definition_id, zup_vertices, origin)
+    return _EDGE_SOURCE["diag_cache"].get((definition_id, bool(zup_vertices), tuple(origin)))
 
 
 def _mark_sketchup_edges(mesh, out_verts, edge_keys):
@@ -1019,8 +1019,9 @@ def _build_mesh_datablock(
             back_layer.data.foreach_set("uv", back_uvs)
 
     mesh.update()
-    _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices))
-    diag_keys = _quad_diagonal_keys(resource.definition_id, zup_vertices)
+    origin = getattr(resource, "origin", None) or (0.0, 0.0, 0.0)
+    _mark_sketchup_edges(mesh, out_verts, _sketchup_edge_keys(resource.definition_id, zup_vertices, origin))
+    diag_keys = _quad_diagonal_keys(resource.definition_id, zup_vertices, origin)
     if diag_keys and mesh.edges:
         import bmesh
 
@@ -1111,6 +1112,32 @@ def _get_or_build_collection(
         len(p.indices) // 3 for p in resource.primitives if not getattr(p, "unpainted_back", False)
     )
     return coll
+
+
+def _align_curves_with_mesh_origins(scene):
+    """Moves the loose edges of far-away definitions to where their faces are.
+
+    For a definition drawn more than 100 m from its own origin, openskp stores
+    the mesh relative to ``InstancedMeshResource.origin`` and puts that offset
+    into the node's matrix. openskp 1.9.0 and 1.10.0 leave the points of the
+    same definition's loose edges relative to the definition's own origin, so
+    under that matrix they would land the whole offset away from the part.
+    Subtracting the offset here puts both in one space. A curve resource that
+    carries an ``origin`` of its own is already relative to it."""
+    origins = {}
+    for resource in scene.mesh_resources:
+        origin = getattr(resource, "origin", None)
+        if origin and any(origin):
+            origins[resource.definition_id] = origin
+    if not origins:
+        return
+    for resource in getattr(scene, "curve_resources", None) or ():
+        origin = origins.get(resource.definition_id)
+        if origin is None or getattr(resource, "origin", None) is not None:
+            continue
+        ox, oy, oz = origin
+        for curve in resource.curves:
+            curve.points_m = [(x - ox, y - oy, z - oz) for x, y, z in curve.points_m]
 
 
 def _build_curve_datablock(name, resource, zup_vertices=False):
@@ -1421,7 +1448,10 @@ def _place_node_linked_duplicates(
     local_matrix = _gltf_matrix_to_blender(node.matrix)
     world_matrix = parent_matrix @ local_matrix
     world_bl = _YUP_TO_ZUP @ world_matrix
-    world_zup = mathutils.Matrix.Identity(4) if is_root else (world_bl @ _ZUP_TO_YUP)
+    # The root sits exactly at the origin, unless its own geometry is stored
+    # relative to an offset (InstancedNode.mesh_origin), which its matrix holds.
+    root_at_origin = is_root and not any(getattr(node, "mesh_origin", None) or ())
+    world_zup = mathutils.Matrix.Identity(4) if root_at_origin else (world_bl @ _ZUP_TO_YUP)
     sketchup_layer_coll = _get_or_build_layer_collection(node.layer, layer_collection_cache, root_collection)
 
     is_group = bool(node_meta.get(id(node), False))
@@ -2478,7 +2508,6 @@ def import_skp(*args, **kwargs):
         _EDGE_SOURCE["cache"] = {}
         _EDGE_SOURCE["diag_cache"] = {}
         _EDGE_SOURCE["preserve_quads"] = False
-        _EDGE_SOURCE["has_shadow_flags"] = False
 
 
 def _import_skp(
@@ -2556,15 +2585,11 @@ def _import_skp(
         print(f"openskp: warning: {message}")
     print(f"openskp: parsed in {time.time() - t0:.1f}s, building objects...")
 
-    version_str = str(raw_parsed.get("version") or "").strip("{}") if isinstance(raw_parsed, dict) else ""
-    major = version_str.split(".", 1)[0]
-    has_shadow_flags = major.isdigit() and int(major) >= 21
     _EDGE_SOURCE["defs"] = (raw_parsed or {}).get("defs_dict") if isinstance(raw_parsed, dict) else None
     _EDGE_SOURCE["cache"] = {}
     _EDGE_SOURCE["diag_cache"] = {}
     _EDGE_SOURCE["preserve_quads"] = bool(preserve_quads)
-    _EDGE_SOURCE["has_shadow_flags"] = has_shadow_flags
-
+    _align_curves_with_mesh_origins(scene)
     resources_by_id = {r.id: r for r in scene.mesh_resources}
     collection_cache = {}
     curve_resources_by_id = {r.id: r for r in getattr(scene, "curve_resources", None) or []}

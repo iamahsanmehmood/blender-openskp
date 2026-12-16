@@ -2242,6 +2242,1064 @@ def test_export_joins_triangles_and_writes_textures():
     print("test_export_joins_triangles_and_writes_textures: OK")
 
 
+def test_export_front_and_back_paint():
+    """Faces painted on both sides (solid, textured, same texture with
+    different front/back UVs, holed faces, and inside nested/rotated/mirrored
+    components) must export both front and back materials and UVs in SketchUp
+    units, while one-sided and unpainted faces keep exporting identically."""
+    import math
+    import struct
+    import tempfile
+    import zlib
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def mini_png(c00, c10, c01, c11):
+        rows = [bytes((*c00, *c10)), bytes((*c01, *c11))]
+        raw = b"".join(b"\x00" + r for r in rows)
+
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def face_basis(normal):
+        nx, ny, nz = normal
+        # Same plane basis as openskp.model.Face docstring (SketchUp's own axes).
+        cx, cy, cz = -ny, nx, 0.0
+        clen = math.hypot(cx, cy)
+        if clen < 1e-3:
+            xr = (1.0, 0.0, 0.0) if nz >= 0.0 else (-1.0, 0.0, 0.0)
+        else:
+            xr = (cx / clen, cy / clen, 0.0)
+        yr = (
+            ny * xr[2] - nz * xr[1],
+            nz * xr[0] - nx * xr[2],
+            nx * xr[1] - ny * xr[0],
+        )
+        return xr, yr
+
+    def inv3(m):
+        a, b, c, d, e, f, g, h, i = m
+        det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        assert abs(det) > 1e-12, m
+        return (
+            (e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+            (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+            (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det,
+        )
+
+    def eval_face_uvs(face, defn, mat, is_back):
+        """Evaluates ``(u, v)`` tiles at every outer-loop vertex of ``face`` in
+        SketchUp inches, matching ``openskp.model.Face``."""
+        if mat is None or mat.texture is None:
+            return None
+        tw = mat.texture.width or 1.0
+        th = mat.texture.height or 1.0
+        pts = _face_outer_pts(face, defn)
+        # Compute face normal from outer loop (Newell)
+        nx = ny = nz = 0.0
+        n = len(pts)
+        for idx in range(n):
+            x0, y0, z0 = pts[idx]
+            x1, y1, z1 = pts[(idx + 1) % n]
+            nx += (y0 - y1) * (z0 + z1)
+            ny += (z0 - z1) * (x0 + x1)
+            nz += (x0 - x1) * (y0 + y1)
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        xr, yr = face_basis((nx / ln, ny / ln, nz / ln))
+        uv_m = face.uv_transform_back if is_back else face.uv_transform
+        im = inv3(uv_m) if uv_m is not None else None
+        out = {}
+        for p in pts:
+            px = p[0] * xr[0] + p[1] * xr[1] + p[2] * xr[2]
+            py = p[0] * yr[0] + p[1] * yr[1] + p[2] * yr[2]
+            if im is not None:
+                u = px * im[0] + py * im[3] + im[6]
+                v = px * im[1] + py * im[4] + im[7]
+                q = px * im[2] + py * im[5] + im[8]
+                u, v = (u / q) / tw, (v / q) / th
+            else:
+                u, v = px / tw, py / th
+            key = tuple(round(c, 2) for c in p)
+            out[key] = (u, v)
+        return out
+
+    def _face_outer_pts(face, defn):
+        pts = []
+        for eid, orient in face.loops[0]:
+            edge = defn.edges[eid]
+            vid = edge.v1_id if orient == 1 else edge.v2_id
+            v = defn.vertices[vid]
+            pts.append((float(v.x), float(v.y), float(v.z)))
+        return pts
+
+    def canonical_normal(pts):
+        nx = ny = nz = 0.0
+        n = len(pts)
+        for idx in range(n):
+            x0, y0, z0 = pts[idx]
+            x1, y1, z1 = pts[(idx + 1) % n]
+            nx += (y0 - y1) * (z0 + z1)
+            ny += (z0 - z1) * (x0 + x1)
+            nz += (x0 - x1) * (y0 + y1)
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        return (nx / ln, ny / ln, nz / ln)
+
+    def side_oriented_key(normal):
+        """Returns ``+1`` when ``normal`` points in the canonical half-space
+        (first non-zero component positive), ``-1`` otherwise. Comparing a face
+        by its canonical ``+`` and ``-`` physical sides verifies that both paint
+        and UVs stay on the exact same 3D side of the face even when import_skp
+        flips a polygon's winding (#33) together with its Front | Back pair."""
+        for c in normal:
+            if abs(c) > 1e-4:
+                return 1 if c > 0.0 else -1
+        return 1
+
+    def face_signatures(defn, mats_by_id):
+        """Maps each face's sorted outer-vertex set (rounded to 0.01 in) to its
+        hole count and its canonical ``+`` / ``-`` physical side materials and
+        evaluated UVs in SketchUp inches."""
+        out = {}
+        for face in defn.faces.values():
+            pts = _face_outer_pts(face, defn)
+            key = tuple(sorted(tuple(round(c, 2) for c in p) for p in pts))
+            fmat = mats_by_id.get(face.material_id) if face.material_id is not None else None
+            bmat = mats_by_id.get(face.back_material_id) if face.back_material_id is not None else None
+            front_info = (fmat.name if fmat else None, eval_face_uvs(face, defn, fmat, False))
+            back_info = (bmat.name if bmat else None, eval_face_uvs(face, defn, bmat, True))
+            sign = side_oriented_key(canonical_normal(pts))
+            pos_side, neg_side = (front_info, back_info) if sign > 0 else (back_info, front_info)
+            out[key] = {
+                "holes": len(face.loops) - 1,
+                "pos_mat": pos_side[0],
+                "neg_mat": neg_side[0],
+                "pos_uv": pos_side[1],
+                "neg_uv": neg_side[1],
+            }
+        return out
+
+    def assert_uv_maps_close(got_uv, want_uv, label):
+        assert (got_uv is None) == (want_uv is None), (label, got_uv, want_uv)
+        if got_uv is None:
+            return
+        assert set(got_uv) == set(want_uv), (label, set(got_uv), set(want_uv))
+        for k in want_uv:
+            gu, gv = got_uv[k]
+            wu, wv = want_uv[k]
+            # SketchUp UVs are periodic in 1.0 tile when shifted; compare exact
+            # (or same fractional offset if openskp/Blender normalized integer shifts).
+            du = abs(gu - wu)
+            dv = abs(gv - wv)
+            assert du < 5e-3 and dv < 5e-3, f"{label} at {k}: got {(gu, gv)}, want {(wu, wv)}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        brick_png = mini_png((200, 40, 40), (40, 200, 40), (40, 40, 200), (220, 220, 40))
+        wood_png = mini_png((180, 120, 60), (140, 80, 40), (210, 160, 90), (110, 70, 30))
+        brick_path = os.path.join(tmp, "brick.png")
+        wood_path = os.path.join(tmp, "wood.png")
+        with open(brick_path, "wb") as f:
+            f.write(brick_png)
+        with open(wood_path, "wb") as f:
+            f.write(wood_png)
+
+        src = os.path.join(tmp, "front_back_src.skp")
+        b = openskp.create()
+        brick = b.add_texture_material("Brick", brick_path, applied_width=24.0, applied_height=12.0)
+        wood = b.add_texture_material("Wood", wood_path, applied_width=18.0, applied_height=9.0)
+        red = b.add_material("Red", (210, 40, 40, 255))
+        blue_glass = b.add_material("BlueGlass", (40, 90, 220, 255), opacity=0.6)
+        green = b.add_material("Green", (50, 180, 70, 255))
+
+        # Nested, rotated, and mirrored components carrying two-sided faces
+        rot90_z = (0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        mirror_x = (-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        with b.add_component_definition("PanelDef") as panel:
+            panel.add_face(
+                [(0, 0, 0), (48, 0, 0), (48, 0, 36), (0, 0, 36)],
+                material=brick,
+                back_material=wood,
+                holes=[[(12, 0, 12), (24, 0, 12), (24, 0, 24), (12, 0, 24)]],
+                front_uv=[((0, 0, 0), (0.0, 0.0)), ((48, 0, 0), (2.0, 0.0)), ((0, 0, 36), (0.0, 3.0))],
+                back_uv=[((0, 0, 0), (0.25, 0.5)), ((48, 0, 0), (0.25, 5.8333)), ((0, 0, 36), (2.25, 0.5))],
+            )
+            panel.add_face(
+                [(0, 10, 0), (20, 10, 0), (20, 25, 0), (0, 25, 0)],
+                material=red,
+                back_material=blue_glass,
+            )
+
+        with b.add_component_definition("FrameDef") as frame:
+            frame.add_instance(panel, name="InnerPanel", translation=(20, 10, 5), matrix3x3=rot90_z)
+            frame.add_face(
+                [(0, 0, 0), (36, 0, 0), (36, 18, 0), (0, 18, 0)],
+                material=red,
+                back_material=wood,
+                back_uv=[((0, 0, 0), (0.0, 0.0)), ((36, 0, 0), (2.0, 0.0)), ((0, 18, 0), (0.0, 2.0))],
+            )
+
+        # 1. Solid front + translucent solid back
+        b.add_face(
+            [(0, 0, 0), (40, 0, 0), (40, 30, 0), (0, 30, 0)],
+            material=red,
+            back_material=blue_glass,
+        )
+        # 2. Textured front + textured back on a wall with a window hole (different UVs)
+        b.add_face(
+            [(0, 60, 0), (120, 60, 0), (120, 60, 96), (0, 60, 96)],
+            material=brick,
+            back_material=wood,
+            holes=[[(30, 60, 30), (60, 60, 30), (60, 60, 60), (30, 60, 60)]],
+            front_uv=[((0, 60, 0), (0.25, 0.5)), ((120, 60, 0), (0.25, 10.5)), ((0, 60, 96), (4.25, 0.5))],
+            back_uv=[((0, 60, 0), (0.1, 0.2)), ((120, 60, 0), (6.7667, 0.2)), ((0, 60, 96), (0.1, 10.8667))],
+        )
+        # 3. Same textured material on both sides with different front & back UVs
+        b.add_face(
+            [(60, 0, 0), (108, 0, 0), (108, 36, 0), (60, 36, 0)],
+            material=brick,
+            back_material=brick,
+            front_uv=[((60, 0, 0), (0.0, 0.0)), ((108, 0, 0), (2.0, 0.0)), ((60, 36, 0), (0.0, 3.0))],
+            back_uv=[((60, 0, 0), (0.5, 0.25)), ((108, 0, 0), (0.5, 4.25)), ((60, 36, 0), (2.0, 0.25))],
+        )
+        # 4. Textured front + solid back
+        b.add_face(
+            [(130, 0, 0), (178, 0, 0), (178, 24, 0), (130, 24, 0)],
+            material=brick,
+            back_material=blue_glass,
+            front_uv=[((130, 0, 0), (0.0, 0.0)), ((178, 0, 0), (2.0, 0.0)), ((130, 24, 0), (0.0, 2.0))],
+        )
+        # 5. Solid front + textured back
+        b.add_face(
+            [(0, -50, 0), (36, -50, 0), (36, -32, 0), (0, -32, 0)],
+            material=red,
+            back_material=wood,
+            back_uv=[((0, -50, 0), (0.2, 0.3)), ((36, -50, 0), (2.2, 0.3)), ((0, -32, 0), (0.2, 2.3))],
+        )
+        # 6-8. Single-sided & unpainted controls (must keep exporting identically)
+        b.add_face([(60, -50, 0), (80, -50, 0), (80, -30, 0), (60, -30, 0)], material=green)
+        b.add_face(
+            [(100, -50, 0), (136, -50, 0), (136, -32, 0), (100, -32, 0)],
+            back_material=wood,
+            back_uv=[((100, -50, 0), (0.0, 0.0)), ((136, -50, 0), (2.0, 0.0)), ((100, -32, 0), (0.0, 2.0))],
+        )
+        b.add_face([(150, -50, 0), (170, -50, 0), (170, -30, 0), (150, -30, 0)])
+
+        b.add_instance(frame, name="FrameNormal", translation=(220, 0, 0), matrix3x3=rot90_z)
+        b.add_instance(frame, name="FrameMirrored", translation=(-220, 0, 0), matrix3x3=mirror_x)
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig = openskp.SkpFile.open(src).parse()
+        orig_mats = {m.id: m for m in orig.materials}
+        orig_root_sigs = face_signatures(orig.root, orig_mats)
+        orig_defs_by_name = {d.name: d for d in orig.definitions.values()}
+
+        for mode_label, linked in (("collection_instances", False), ("linked_duplicates", True)):
+            _reset_clean_scene()
+            import_skp.import_skp(src, bpy.context, keep_hierarchy=True, linked_duplicates=linked)
+            bpy.context.view_layer.update()
+
+            out = os.path.join(tmp, f"front_back_out_{mode_label}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0, (mode_label, st)
+            assert st["materials_written"] == 5, (mode_label, st)
+
+            got = openskp.SkpFile.open(out).parse()
+            got_mats_by_id = {m.id: m for m in got.materials}
+            got_mats = {m.name: m for m in got.materials}
+            assert set(got_mats) == {"Brick", "Wood", "Red", "BlueGlass", "Green"}, (mode_label, set(got_mats))
+            assert tuple(got_mats["Red"].color[:3]) == (210, 40, 40)
+            assert tuple(got_mats["BlueGlass"].color[:3]) == (40, 90, 220)
+            assert abs(got_mats["BlueGlass"].transparency - 0.6) < 1e-2, got_mats["BlueGlass"].transparency
+            assert tuple(got_mats["Green"].color[:3]) == (50, 180, 70)
+            assert got_mats["Brick"].texture is not None and got_mats["Brick"].texture.data == brick_png
+            assert got_mats["Wood"].texture is not None and got_mats["Wood"].texture.data == wood_png
+            assert abs(got_mats["Brick"].texture.width - 24.0) < 1e-2
+            assert abs(got_mats["Brick"].texture.height - 12.0) < 1e-2
+            assert abs(got_mats["Wood"].texture.width - 18.0) < 1e-2
+            assert abs(got_mats["Wood"].texture.height - 9.0) < 1e-2
+
+            # Compare every root face (materials, holes, front & back UVs) in SketchUp inches
+            got_root_sigs = face_signatures(got.root, got_mats_by_id)
+            assert set(got_root_sigs) == set(orig_root_sigs), (
+                mode_label, len(got_root_sigs), len(orig_root_sigs)
+            )
+            for fkey, want in orig_root_sigs.items():
+                actual = got_root_sigs[fkey]
+                assert actual["holes"] == want["holes"], (mode_label, fkey, actual, want)
+                assert actual["pos_mat"] == want["pos_mat"], (mode_label, fkey, actual, want)
+                assert actual["neg_mat"] == want["neg_mat"], (mode_label, fkey, actual, want)
+                assert_uv_maps_close(actual["pos_uv"], want["pos_uv"], f"{mode_label} root +side {fkey[0]}")
+                assert_uv_maps_close(actual["neg_uv"], want["neg_uv"], f"{mode_label} root -side {fkey[0]}")
+
+            # Compare nested definitions and rotated/mirrored placements
+            got_defs_by_name = {d.name: d for d in got.definitions.values()}
+            assert set(got_defs_by_name) == {"PanelDef", "FrameDef"}, (mode_label, set(got_defs_by_name))
+            for dname in ("PanelDef", "FrameDef"):
+                want_ds = face_signatures(orig_defs_by_name[dname], orig_mats)
+                got_ds = face_signatures(got_defs_by_name[dname], got_mats_by_id)
+                assert set(got_ds) == set(want_ds), (mode_label, dname, set(got_ds), set(want_ds))
+                for fkey, want in want_ds.items():
+                    actual = got_ds[fkey]
+                    assert actual["holes"] == want["holes"], (mode_label, dname, actual, want)
+                    assert actual["pos_mat"] == want["pos_mat"], (mode_label, dname, actual, want)
+                    assert actual["neg_mat"] == want["neg_mat"], (mode_label, dname, actual, want)
+                    assert_uv_maps_close(actual["pos_uv"], want["pos_uv"], f"{mode_label} {dname} +side")
+                    assert_uv_maps_close(actual["neg_uv"], want["neg_uv"], f"{mode_label} {dname} -side")
+
+            # Verify root instance placements (normal rotated + mirrored)
+            got_insts = {inst.name: inst for inst in got.root.instances}
+            assert set(got_insts) == {"FrameNormal", "FrameMirrored"}, (mode_label, set(got_insts))
+            orig_insts = {inst.name: inst for inst in orig.root.instances}
+            for iname in ("FrameNormal", "FrameMirrored"):
+                gm = got_insts[iname].matrix
+                wm = orig_insts[iname].matrix
+                for k in range(12):
+                    assert abs(gm[k] - wm[k]) < 1e-2, (mode_label, iname, k, gm, wm)
+                # Verify determinant sign (openskp's 13-element matrix stores 3x3 in 0..8)
+                det = (
+                    gm[0] * (gm[4] * gm[8] - gm[5] * gm[7])
+                    - gm[1] * (gm[3] * gm[8] - gm[5] * gm[6])
+                    + gm[2] * (gm[3] * gm[7] - gm[4] * gm[6])
+                )
+                assert abs(abs(det) - 1.0) < 1e-2 and (det < 0.0) == (iname == "FrameMirrored"), (
+                    mode_label, iname, det
+                )
+
+            # Verify nested InnerPanel instance inside FrameDef
+            frame_def = got_defs_by_name["FrameDef"]
+            assert len(frame_def.instances) == 1, frame_def.instances
+            inner_inst = frame_def.instances[0]
+            assert got.definitions[inner_inst.ref_idx].name == "PanelDef"
+            orig_inner = orig_defs_by_name["FrameDef"].instances[0]
+            for k in range(12):
+                assert abs(inner_inst.matrix[k] - orig_inner.matrix[k]) < 1e-2, (mode_label, k, inner_inst.matrix)
+
+        # Editing the back material's ShaderNodeGroup updates only the back paint.
+        _reset_clean_scene()
+        import_skp.import_skp(src, bpy.context, keep_hierarchy=True)
+        bpy.context.view_layer.update()
+        blue_group = bpy.data.node_groups["BlueGlass"]
+        blue_bsdf = next(n for n in blue_group.nodes if n.type == "BSDF_PRINCIPLED")
+        new_back_rgb = (240, 200, 30)
+        nlr, nlg, nlb = import_skp.srgb_to_linear(tuple(c / 255.0 for c in new_back_rgb))
+        blue_bsdf.inputs["Base Color"].default_value = (nlr, nlg, nlb, 1.0)
+        blue_bsdf.inputs["Alpha"].default_value = 0.85
+        edited_out = os.path.join(tmp, "front_back_edited_back.skp")
+        export_skp.export_skp(edited_out, bpy.context)
+        edited = openskp.SkpFile.open(edited_out).parse()
+        emats = {m.name: m for m in edited.materials}
+        assert tuple(emats["Red"].color[:3]) == (210, 40, 40), emats["Red"].color
+        assert tuple(emats["BlueGlass"].color[:3]) == new_back_rgb, emats["BlueGlass"].color
+        assert abs(emats["BlueGlass"].transparency - 0.85) < 1e-2, emats["BlueGlass"].transparency
+
+        # Plain Blender material built with Geometry > Backfacing Mix Shader also exports both sides.
+        _reset_clean_scene()
+        custom = bpy.data.materials.new("TwoSidedCustom")
+        custom.use_nodes = True
+        cnt = custom.node_tree
+        for n in list(cnt.nodes):
+            cnt.nodes.remove(n)
+        c_out = cnt.nodes.new("ShaderNodeOutputMaterial")
+        c_geo = cnt.nodes.new("ShaderNodeNewGeometry")
+        c_mix = cnt.nodes.new("ShaderNodeMixShader")
+        c_front = cnt.nodes.new("ShaderNodeBsdfPrincipled")
+        c_back = cnt.nodes.new("ShaderNodeBsdfPrincipled")
+        flr, flg, flb = import_skp.srgb_to_linear((230 / 255.0, 100 / 255.0, 20 / 255.0))
+        blr, blg, blb = import_skp.srgb_to_linear((20 / 255.0, 170 / 255.0, 190 / 255.0))
+        c_front.inputs["Base Color"].default_value = (flr, flg, flb, 1.0)
+        c_back.inputs["Base Color"].default_value = (blr, blg, blb, 1.0)
+        cnt.links.new(c_geo.outputs["Backfacing"], c_mix.inputs["Fac"])
+        cnt.links.new(c_front.outputs["BSDF"], c_mix.inputs[1])
+        cnt.links.new(c_back.outputs["BSDF"], c_mix.inputs[2])
+        cnt.links.new(c_mix.outputs["Shader"], c_out.inputs["Surface"])
+
+        me = bpy.data.meshes.new("TwoSidedPlane")
+        me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+        me.materials.append(custom)
+        me.update()
+        plane = bpy.data.objects.new("TwoSidedPlane", me)
+        bpy.context.scene.collection.objects.link(plane)
+        bpy.context.view_layer.update()
+        custom_out = os.path.join(tmp, "custom_backfacing.skp")
+        export_skp.export_skp(custom_out, bpy.context)
+        cm = openskp.SkpFile.open(custom_out).parse()
+        cmats = {m.id: m for m in cm.materials}
+        cfaces = list(cm.root.faces.values())
+        assert len(cfaces) == 1
+        assert tuple(cmats[cfaces[0].material_id].color[:3]) == (230, 100, 20)
+        assert tuple(cmats[cfaces[0].back_material_id].color[:3]) == (20, 170, 190)
+
+    _reset_clean_scene()
+    print("test_export_front_and_back_paint: OK")
+
+
+def test_export_same_paint_on_both_sides():
+    """Faces painted the same on both sides — directly or by inheriting a
+    component/group instance's paint — arrive from import_skp as a single
+    double-sided material (``openskp_material_index`` with no back index).
+    Export must write both ``material`` and ``back_material`` (with UVs on both
+    sides when textured) under both ``unpainted_faces="style"`` and ``"tag"``,
+    while one-sided imported faces, unpainted faces, and plain Blender-created
+    materials keep exporting single-sided / unpainted."""
+    import math
+    import struct
+    import tempfile
+    import zlib
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def mini_png(c00, c10, c01, c11):
+        rows = [bytes((*c00, *c10)), bytes((*c01, *c11))]
+        raw = b"".join(b"\x00" + r for r in rows)
+
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def resolved_world_face_paints(model):
+        """Returns a sorted multiset of ``(mat_pair, is_textured_pair)`` across
+        every visible face in world space, resolving instance-inherited paint
+        the same way SketchUp does (an unpainted face side inside a painted
+        instance takes the instance's material on that side)."""
+        from openskp._core import multiply_matrices, transform_point
+
+        mats_by_id = {m.id: m for m in model.materials}
+        out = {}
+
+        def face_outer(defn, face, world_m):
+            pts = []
+            for eid, sign in face.loops[0]:
+                e = defn.edges[eid]
+                v = defn.vertices[e.v1_id if sign == 1 else e.v2_id]
+                pts.append(transform_point((float(v.x), float(v.y), float(v.z)), world_m))
+            return pts
+
+        def walk(defn, world_m, inherited_mat):
+            for face in defn.faces.values():
+                if not face.loops or face.hidden:
+                    continue
+                pts = face_outer(defn, face, world_m)
+                key = tuple(sorted(tuple(round(c, 1) for c in p) for p in pts))
+                fm = mats_by_id.get(face.material_id) if face.material_id is not None else inherited_mat
+                bm = mats_by_id.get(face.back_material_id) if face.back_material_id is not None else inherited_mat
+                # Canonical unordered side names when comparing same-both vs one-sided vs unpainted
+                # plus exact ordered pair when comparing physical sides.
+                nx = ny = nz = 0.0
+                n = len(pts)
+                for i in range(n):
+                    x0, y0, z0 = pts[i]
+                    x1, y1, z1 = pts[(i + 1) % n]
+                    nx += (y0 - y1) * (z0 + z1)
+                    ny += (z0 - z1) * (x0 + x1)
+                    nz += (x0 - x1) * (y0 + y1)
+                sign = 1
+                for c in (nx, ny, nz):
+                    if abs(c) > 1e-4:
+                        sign = 1 if c > 0.0 else -1
+                        break
+                fn = fm.name if fm is not None else None
+                bn = bm.name if bm is not None else None
+                pair = (fn, bn) if sign > 0 else (bn, fn)
+                out[key] = (
+                    pair,
+                    bool(fm and fm.texture is not None),
+                    bool(bm and bm.texture is not None),
+                    face.uv_transform is not None,
+                    face.uv_transform_back is not None,
+                )
+            for inst in defn.instances:
+                child = model.definitions.get(inst.ref_idx)
+                if child is None or inst.hidden:
+                    continue
+                inst_mat = mats_by_id.get(inst.material_id) if getattr(inst, "material_id", None) is not None else None
+                walk(child, multiply_matrices(world_m, inst.matrix), inst_mat or inherited_mat)
+
+        ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        walk(model.root, ident, None)
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        brick_png = mini_png((200, 50, 40), (50, 200, 60), (40, 60, 210), (230, 210, 40))
+        brick_path = os.path.join(tmp, "brick_same.png")
+        with open(brick_path, "wb") as f:
+            f.write(brick_png)
+
+        src = os.path.join(tmp, "same_both_sides.skp")
+        b = openskp.create()
+        plain_red = b.add_material("PlainRed", (200, 45, 45, 255))
+        own_gold = b.add_material("OwnGold", (220, 175, 40, 255))
+        one_green = b.add_material("OneGreen", (40, 170, 70, 255))
+        brick_tex = b.add_texture_material("BrickTex", brick_path, applied_width=24.0, applied_height=12.0)
+        wall_tag = b.add_layer("WallTag", color=(90, 140, 200))
+
+        with b.add_component_definition("PaintedBox") as box_def:
+            # Unpainted face inside component: inherits instance paint on BOTH sides
+            box_def.add_face([(0, 0, 0), (24, 0, 0), (24, 24, 0), (0, 24, 0)])
+            # Own same-paint-both-sides face overrides instance paint
+            box_def.add_face(
+                [(0, 0, 24), (24, 0, 24), (24, 24, 24), (0, 24, 24)],
+                material=own_gold,
+                back_material=own_gold,
+            )
+
+        # Root faces: same solid both sides, same texture+UV both sides, one-sided front only, unpainted
+        b.add_face(
+            [(0, 0, 0), (30, 0, 0), (30, 20, 0), (0, 20, 0)],
+            material=plain_red,
+            back_material=plain_red,
+        )
+        same_uv = [((40, 0, 0), (0.25, 0.5)), ((88, 0, 0), (2.25, 0.5)), ((40, 24, 0), (0.25, 2.5))]
+        b.add_face(
+            [(40, 0, 0), (88, 0, 0), (88, 24, 0), (40, 24, 0)],
+            material=brick_tex,
+            back_material=brick_tex,
+            front_uv=same_uv,
+            back_uv=same_uv,
+        )
+        b.add_face(
+            [(100, 0, 0), (130, 0, 0), (130, 20, 0), (100, 20, 0)],
+            material=one_green,
+            layer=wall_tag,
+        )
+        b.add_face([(140, 0, 0), (170, 0, 0), (170, 20, 0), (140, 20, 0)], layer=wall_tag)
+
+        # Component instances painted on the instance (both sides inherit) — rotated & mirrored
+        c45 = math.cos(math.radians(45.0))
+        s45 = math.sin(math.radians(45.0))
+        b.add_instance(
+            box_def,
+            name="RedInst",
+            translation=(0, 50, 0),
+            matrix3x3=(c45, -s45, 0, s45, c45, 0, 0, 0, 1),
+            material=plain_red,
+        )
+        b.add_instance(
+            box_def,
+            name="BrickInstMirrored",
+            translation=(100, 50, 0),
+            matrix3x3=(-1, 0, 0, 0, 1, 0, 0, 0, 1),
+            material=brick_tex,
+        )
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig = openskp.SkpFile.open(src).parse()
+        want = resolved_world_face_paints(orig)
+        assert len(want) == 8, len(want)
+
+        for unpainted_mode in ("style", "tag"):
+            for linked in (False, True):
+                _reset_clean_scene()
+                import_skp.import_skp(
+                    src,
+                    bpy.context,
+                    keep_hierarchy=True,
+                    linked_duplicates=linked,
+                    unpainted_faces=unpainted_mode,
+                )
+                bpy.context.view_layer.update()
+                out = os.path.join(tmp, f"same_both_{unpainted_mode}_{int(linked)}.skp")
+                st = export_skp.export_skp(out, bpy.context)
+                assert st["faces_skipped"] == 0, (unpainted_mode, linked, st)
+                got = openskp.SkpFile.open(out).parse()
+                actual = resolved_world_face_paints(got)
+                assert set(actual) == set(want), (unpainted_mode, linked, len(actual), len(want))
+                for fkey, (want_pair, want_ftex, want_btex, _, _) in want.items():
+                    got_pair, got_ftex, got_btex, got_fuv, got_buv = actual[fkey]
+                    assert got_pair == want_pair, (unpainted_mode, linked, fkey, got_pair, want_pair)
+                    assert (got_ftex, got_btex) == (want_ftex, want_btex), (
+                        unpainted_mode, linked, fkey, (got_ftex, got_btex), (want_ftex, want_btex)
+                    )
+                    if want_ftex and want_btex:
+                        # Textured on both sides: both front and back UVs must be written
+                        assert got_fuv and got_buv, (unpainted_mode, linked, fkey, got_fuv, got_buv)
+
+        # Real bundled fixtures: sdk_scene_hidden_back_uv_2021.skp (includes a same-paint-both-sides
+        # third face) and sdk_colorized_textures_2021.skp (Tile Shift, Tile Tint).
+        fixtures_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+        for fname in ("sdk_scene_hidden_back_uv_2021.skp", "sdk_colorized_textures_2021.skp"):
+            fpath = os.path.join(fixtures_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            orig_f = openskp.SkpFile.open(fpath).parse()
+            want_f = resolved_world_face_paints(orig_f)
+            _reset_clean_scene()
+            import_skp.import_skp(fpath, bpy.context, keep_hierarchy=True)
+            bpy.context.view_layer.update()
+            out_f = os.path.join(tmp, f"rt_{fname}")
+            export_skp.export_skp(out_f, bpy.context)
+            got_f = openskp.SkpFile.open(out_f).parse()
+            actual_f = resolved_world_face_paints(got_f)
+            assert set(actual_f) == set(want_f), (fname, len(actual_f), len(want_f))
+            for fkey, (want_pair, _, _, _, _) in want_f.items():
+                got_pair = actual_f[fkey][0]
+                assert got_pair == want_pair, (fname, fkey, got_pair, want_pair)
+
+        # A plain material created in Blender itself (no openskp_ custom properties)
+        # must still export front-only (back_material_id is None).
+        _reset_clean_scene()
+        plain_mat = bpy.data.materials.new("BlenderOnlyRed")
+        plain_mat.diffuse_color = (0.8, 0.1, 0.1, 1.0)
+        bpy.ops.mesh.primitive_plane_add(size=2.0)
+        plane = bpy.context.active_object
+        plane.data.materials.append(plain_mat)
+        bpy.context.view_layer.update()
+        out_bl = os.path.join(tmp, "blender_only_front.skp")
+        export_skp.export_skp(out_bl, bpy.context)
+        m_bl = openskp.SkpFile.open(out_bl).parse()
+        bl_faces = list(m_bl.root.faces.values())
+        assert len(bl_faces) == 1
+        assert bl_faces[0].material_id is not None and bl_faces[0].back_material_id is None, bl_faces[0]
+
+    _reset_clean_scene()
+    print("test_export_same_paint_on_both_sides: OK")
+
+
+def test_export_loose_edges_and_curves():
+    """Loose edges and curves (open polylines, closed loops, junctions,
+    curve-only components, mixed face+edge components, nested/rotated/mirrored
+    components, and plain Blender meshes with both faces and loose edges) must
+    export via add_polyline in the right component and on the right tag, without
+    writing face edges twice."""
+    import tempfile
+
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def loose_edge_segments(defn):
+        """Returns sorted canonical ``(p1, p2)`` endpoint pairs (rounded to
+        0.01 in) for every edge in ``defn`` not owned by any face."""
+        face_eids = {eid for f in defn.faces.values() for lp in f.loops for eid, _ in lp}
+        segs = []
+        for eid, edge in defn.edges.items():
+            if eid in face_eids:
+                continue
+            v1 = defn.vertices[edge.v1_id]
+            v2 = defn.vertices[edge.v2_id]
+            p1 = (round(float(v1.x), 2), round(float(v1.y), 2), round(float(v1.z), 2))
+            p2 = (round(float(v2.x), 2), round(float(v2.y), 2), round(float(v2.z), 2))
+            segs.append((p1, p2) if p1 <= p2 else (p2, p1))
+        return sorted(segs)
+
+    def face_edge_count(defn):
+        return len({eid for f in defn.faces.values() for lp in f.loops for eid, _ in lp})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "loose_edges_src.skp")
+        b = openskp.create()
+        guides = b.add_layer("Guides")
+        framing = b.add_layer("Framing")
+        rot90_z = (0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        mirror_x = (-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+
+        # 1. Curve-only leaf component (0 faces)
+        with b.add_component_definition("WireBracket") as wire:
+            wire.add_polyline([(0, 0, 0), (12, 0, 0), (12, 8, 0), (12, 8, 6)])
+            wire.add_polyline([(20, 0, 0), (28, 0, 0), (24, 6, 0)], closed=True)
+
+        # 2. Leaf component with BOTH faces AND loose edges
+        with b.add_component_definition("BoxWithAntenna") as box_ant:
+            box_ant.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+            # Loose antenna attached to corner (10, 10, 0) plus detached bar
+            box_ant.add_polyline([(10, 10, 0), (10, 10, 24), (16, 10, 24)])
+            box_ant.add_polyline([(0, -6, 0), (10, -6, 0)])
+
+        # 3. Outer assembly with its own loose edges + nested rotated children
+        with b.add_component_definition("AssemblyDef") as asm:
+            asm.add_polyline([(0, 0, 0), (0, 0, 30), (30, 0, 30)])
+            asm.add_instance(wire, name="NestedWire", translation=(15, 5, 0), matrix3x3=rot90_z, layer=guides)
+            asm.add_instance(box_ant, name="NestedBox", translation=(0, 30, 0), matrix3x3=rot90_z, layer=framing)
+
+        # Root loose edges: open chain, closed rectangle, Y-junction, plus one root face
+        b.add_polyline([(0, 0, 0), (20, 0, 0), (20, 15, 0), (40, 15, 10)])
+        b.add_polyline([(0, 30, 0), (16, 30, 0), (16, 46, 0), (0, 46, 0)], closed=True)
+        b.add_polyline([(60, 0, 0), (72, 0, 0)])
+        b.add_polyline([(60, 0, 0), (60, 12, 0)])
+        b.add_polyline([(60, 0, 0), (60, 0, 12)])
+        b.add_face([(100, 0, 0), (120, 0, 0), (120, 20, 0), (100, 20, 0)])
+
+        b.add_instance(asm, name="AssemblyNormal", translation=(200, 0, 0), matrix3x3=rot90_z, layer=framing)
+        b.add_instance(asm, name="AssemblyMirrored", translation=(-200, 0, 0), matrix3x3=mirror_x, layer=guides)
+        b.add_instance(wire, name="StandaloneWire", translation=(0, -60, 0), layer=guides)
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig = openskp.SkpFile.open(src).parse()
+        orig_defs = {d.name: d for d in orig.definitions.values()}
+
+        for mode_label, linked in (("collection_instances", False), ("linked_duplicates", True)):
+            _reset_clean_scene()
+            import_skp.import_skp(src, bpy.context, keep_hierarchy=True, linked_duplicates=linked)
+            bpy.context.view_layer.update()
+
+            out = os.path.join(tmp, f"loose_edges_out_{mode_label}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0, (mode_label, st)
+
+            got = openskp.SkpFile.open(out).parse()
+            got_defs = {d.name: d for d in got.definitions.values()}
+
+            # Exact definitions (no split of BoxWithAntenna or "(lines)" suffix leak)
+            assert set(got_defs) == {"WireBracket", "BoxWithAntenna", "AssemblyDef"}, (
+                mode_label, set(got_defs)
+            )
+            # Root faces & loose edges match exactly, with no face edges duplicated
+            assert len(got.root.faces) == len(orig.root.faces) == 1, mode_label
+            assert loose_edge_segments(got.root) == loose_edge_segments(orig.root), (
+                mode_label, loose_edge_segments(got.root), loose_edge_segments(orig.root)
+            )
+            assert len(got.root.edges) == face_edge_count(got.root) + len(loose_edge_segments(got.root)), (
+                mode_label, len(got.root.edges)
+            )
+
+            # Each definition's loose edges, face counts, and total edge counts match
+            for dname in ("WireBracket", "BoxWithAntenna", "AssemblyDef"):
+                gd, od = got_defs[dname], orig_defs[dname]
+                assert len(gd.faces) == len(od.faces), (mode_label, dname, len(gd.faces), len(od.faces))
+                assert loose_edge_segments(gd) == loose_edge_segments(od), (
+                    mode_label, dname, loose_edge_segments(gd), loose_edge_segments(od)
+                )
+                assert len(gd.edges) == face_edge_count(gd) + len(loose_edge_segments(gd)), (
+                    mode_label, dname, len(gd.edges), face_edge_count(gd)
+                )
+
+            # Root placements preserve tags, transforms, and mirroring
+            got_insts = {i.name: i for i in got.root.instances}
+            orig_insts = {i.name: i for i in orig.root.instances}
+            assert set(got_insts) == {"AssemblyNormal", "AssemblyMirrored", "StandaloneWire"}, (
+                mode_label, set(got_insts)
+            )
+            for iname in orig_insts:
+                gi, oi = got_insts[iname], orig_insts[iname]
+                assert got.definitions[gi.ref_idx].name == orig.definitions[oi.ref_idx].name, (mode_label, iname)
+                assert (gi.layer or "Layer0") == (oi.layer or "Layer0"), (mode_label, iname, gi.layer, oi.layer)
+                for k in range(12):
+                    assert abs(gi.matrix[k] - oi.matrix[k]) < 1e-2, (mode_label, iname, k, gi.matrix, oi.matrix)
+
+            # Nested placements inside AssemblyDef preserve tags and transforms
+            got_nested = {i.name: i for i in got_defs["AssemblyDef"].instances}
+            orig_nested = {i.name: i for i in orig_defs["AssemblyDef"].instances}
+            assert set(got_nested) == {"NestedWire", "NestedBox"}, (mode_label, set(got_nested))
+            for iname in orig_nested:
+                gi, oi = got_nested[iname], orig_nested[iname]
+                assert got.definitions[gi.ref_idx].name == orig.definitions[oi.ref_idx].name
+                assert (gi.layer or "Layer0") == (oi.layer or "Layer0"), (mode_label, iname, gi.layer, oi.layer)
+                for k in range(12):
+                    assert abs(gi.matrix[k] - oi.matrix[k]) < 1e-2, (mode_label, iname, k, gi.matrix, oi.matrix)
+
+        # Plain Blender meshes: mixed face+loose edges AND edges-only on tags
+        _reset_clean_scene()
+        guides_coll = bpy.data.collections.new("Guides")
+        framing_coll = bpy.data.collections.new("Framing")
+        bpy.context.scene.collection.children.link(guides_coll)
+        bpy.context.scene.collection.children.link(framing_coll)
+
+        # Mixed mesh on "Guides": 1 quad (4 face edges) + 2 loose edges (1 attached to corner, 1 separate)
+        me_mix = bpy.data.meshes.new("MixedMesh")
+        me_mix.from_pydata(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (1, 1, 2), (2, 0, 0), (3, 0, 0)],
+            [(2, 4), (5, 6)],
+            [(0, 1, 2, 3)],
+        )
+        me_mix.update()
+        o_mix = bpy.data.objects.new("MixedMesh", me_mix)
+        guides_coll.objects.link(o_mix)
+
+        # Pure edges-only mesh on "Framing": closed 4-edge square + 2-edge open V
+        me_wire = bpy.data.meshes.new("WireOnly")
+        me_wire.from_pydata(
+            [(0, 3, 0), (1, 3, 0), (1, 4, 0), (0, 4, 0), (2, 3, 0), (2.5, 4, 0), (3, 3, 0)],
+            [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6)],
+            [],
+        )
+        me_wire.update()
+        o_wire = bpy.data.objects.new("WireOnly", me_wire)
+        framing_coll.objects.link(o_wire)
+        bpy.context.view_layer.update()
+
+        plain_out = os.path.join(tmp, "plain_loose_edges.skp")
+        st_plain = export_skp.export_skp(plain_out, bpy.context)
+        assert st_plain["faces_written"] == 1 and st_plain["objects_exported"] == 2, st_plain
+        pm = openskp.SkpFile.open(plain_out).parse()
+        assert len(pm.root.faces) == 1
+        assert face_edge_count(pm.root) == 4
+        loose_segs = loose_edge_segments(pm.root)
+        assert len(loose_segs) == 8, loose_segs  # 2 from MixedMesh + 6 from WireOnly; 0 face edges duplicated
+        assert len(pm.root.edges) == 12, len(pm.root.edges)
+        plain_scene = openskp.SkpFile.open(plain_out).build_scene()
+        edges_by_layer = {}
+        for cs in plain_scene.curve_sets:
+            n_segs = len(cs.points_m) if cs.closed else max(0, len(cs.points_m) - 1)
+            edges_by_layer[cs.layer or "Layer0"] = edges_by_layer.get(cs.layer or "Layer0", 0) + n_segs
+        assert edges_by_layer == {"Framing": 6, "Guides": 2}, edges_by_layer
+
+    _reset_clean_scene()
+    print("test_export_loose_edges_and_curves: OK")
+
+
+def test_export_scenes():
+    """Verifies cameras in a ``Scenes`` collection export as SketchUp scenes
+    with exact position, view direction, up vector, projection (perspective or
+    parallel), FOV / orthographic height, tab order, and optional hidden tags
+    — both through ``openskp.create() -> import -> export -> parse`` with
+    nested/rotated/mirrored components and for Blender-authored cameras."""
+    import math
+    import tempfile
+    import mathutils
+    import openskp
+
+    import_skp = _load_module("import_skp")
+
+    def unit(v):
+        n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        assert n > 1e-12, v
+        return (v[0] / n, v[1] / n, v[2] / n)
+
+    def ortho_up(fwd, up_v):
+        f = unit(fwd)
+        dot = up_v[0] * f[0] + up_v[1] * f[1] + up_v[2] * f[2]
+        return unit((up_v[0] - dot * f[0], up_v[1] - dot * f[1], up_v[2] - dot * f[2]))
+
+    def vdist(a, b):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+    def assert_pages_match(got_pages, want_pages, label=""):
+        assert [p.name for p in got_pages] == [p.name for p in want_pages], (
+            label,
+            [p.name for p in got_pages],
+            [p.name for p in want_pages],
+        )
+        for g, w in zip(got_pages, want_pages):
+            assert g.parallel == w.parallel, (label, g.name, g.parallel, w.parallel)
+            assert vdist(g.eye, w.eye) < 1e-2, (label, g.name, g.eye, w.eye)
+            g_fwd = unit(tuple(t - e for t, e in zip(g.target, g.eye)))
+            w_fwd = unit(tuple(t - e for t, e in zip(w.target, w.eye)))
+            assert vdist(g_fwd, w_fwd) < 1e-4, (label, g.name, g_fwd, w_fwd)
+            g_up = ortho_up(g_fwd, g.up)
+            w_up = ortho_up(w_fwd, w.up)
+            assert vdist(g_up, w_up) < 1e-4, (label, g.name, g_up, w_up)
+            if w.parallel:
+                assert abs(g.ortho_height - w.ortho_height) < 1e-2, (
+                    label, g.name, g.ortho_height, w.ortho_height,
+                )
+            else:
+                assert abs(g.fov - w.fov) < 1e-2, (label, g.name, g.fov, w.fov)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "scenes_src.skp")
+        b = openskp.create()
+        mat_red = b.add_material("RedBrick", (190, 60, 50, 255))
+        roof_layer = b.add_layer("Roof")
+
+        with b.add_component_definition("UnitBox") as box_def:
+            box_def.add_face([(0, 0, 0), (20, 0, 0), (20, 20, 0), (0, 20, 0)], material=mat_red)
+            box_def.add_face([(0, 0, 20), (0, 20, 20), (20, 20, 20), (20, 0, 20)], material=mat_red)
+
+        c45 = math.cos(math.radians(45.0))
+        s45 = math.sin(math.radians(45.0))
+        with b.add_component_definition("NestedGroup") as grp_def:
+            grp_def.add_instance(
+                box_def,
+                name="RotBox",
+                translation=(10.0, 5.0, 0.0),
+                matrix3x3=(c45, -s45, 0.0, s45, c45, 0.0, 0.0, 0.0, 1.0),
+            )
+            grp_def.add_instance(
+                box_def,
+                name="MirroredBox",
+                translation=(60.0, 0.0, 0.0),
+                matrix3x3=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            )
+
+        b.add_face([(0, 0, 0), (120, 0, 0), (120, 100, 0), (0, 100, 0)], layer=roof_layer)
+        b.add_instance(grp_def, name="GroupA", translation=(15.0, 25.0, 10.0))
+        b.add_instance(
+            grp_def,
+            name="GroupB_Mirrored",
+            translation=(150.0, 25.0, 10.0),
+            matrix3x3=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        )
+
+        # Non-alphabetical tab order mixing perspective, top-down parallel,
+        # rolled up vector, and side elevation parallel.
+        b.add_scene(
+            "Overview",
+            (240.0, -300.0, 180.0),
+            (40.0, 50.0, 30.0),
+            (0.0, 0.0, 1.0),
+            perspective=True,
+            fov=45.0,
+        )
+        b.add_scene(
+            "Top Plan",
+            (60.0, 40.0, 400.0),
+            (60.0, 40.0, 0.0),
+            (0.0, 1.0, 0.0),
+            perspective=False,
+            ortho_height=180.0,
+        )
+        b.add_scene(
+            "Tilted Detail",
+            (-120.0, 140.0, 90.0),
+            (30.0, 20.0, 40.0),
+            (0.3, -0.2, 0.9327379053),
+            perspective=True,
+            fov=28.5,
+        )
+        b.add_scene(
+            "Alpha",
+            (0.0, -250.0, 50.0),
+            (0.0, 0.0, 50.0),
+            (0.0, 0.0, 1.0),
+            perspective=False,
+            ortho_height=96.0,
+        )
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig_model = openskp.SkpFile.open(src).parse()
+        assert [p.name for p in orig_model.pages] == ["Overview", "Top Plan", "Tilted Detail", "Alpha"]
+
+        for linked_dups in (False, True):
+            _reset_clean_scene()
+            import_skp.import_skp(src, bpy.context, keep_hierarchy=True, linked_duplicates=linked_dups)
+            bpy.context.view_layer.update()
+
+            # Add an optional custom hidden-layers tag on "Top Plan" to verify
+            # hidden_layers pass-through when present.
+            top_cam = bpy.data.objects["Top Plan"]
+            top_cam["sketchup_hidden_layers"] = ["Roof"]
+
+            out = os.path.join(tmp, f"scenes_out_{int(linked_dups)}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0, st
+            assert st["definitions_written"] >= 2, st
+            parsed = openskp.SkpFile.open(out).parse()
+            assert_pages_match(parsed.pages, orig_model.pages, label=f"linked_dups={linked_dups}")
+
+            # Verify hidden_layers carried through on "Top Plan".
+            top_page = next(p for p in parsed.pages if p.name == "Top Plan")
+            assert top_page.hidden_layers == ["Roof"], top_page.hidden_layers
+
+        # Real SketchUp fixture round-trip: two_scenes_2021.skp
+        fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "two_scenes_2021.skp")
+        if os.path.isfile(fixture):
+            orig_fix = openskp.SkpFile.open(fixture).parse()
+            want_fix = [p for p in orig_fix.pages if getattr(p, "use_camera", True) and p.eye and p.target]
+            _reset_clean_scene()
+            import_skp.import_skp(fixture, bpy.context, keep_hierarchy=True)
+            bpy.context.view_layer.update()
+            out_fix = os.path.join(tmp, "two_scenes_out.skp")
+            export_skp.export_skp(out_fix, bpy.context)
+            got_fix = openskp.SkpFile.open(out_fix).parse()
+            assert_pages_match(got_fix.pages, want_fix, label="two_scenes_2021")
+
+        # Blender-authored cameras: AUTO sensor_fit (persp & ortho), parented to
+        # rotated+mirrored Empty, non-Scenes camera ignored, hidden camera
+        # ignored, and explicit selection filtering.
+        _reset_clean_scene()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+        cube = bpy.context.active_object
+        cube.select_set(False)
+
+        outside_cam_data = bpy.data.cameras.new("OutsideCam")
+        outside_cam = bpy.data.objects.new("OutsideCam", outside_cam_data)
+        bpy.context.scene.collection.objects.link(outside_cam)
+
+        scenes_coll = bpy.data.collections.new("Scenes")
+        bpy.context.scene.collection.children.link(scenes_coll)
+
+        parent_empty = bpy.data.objects.new("CamRig", None)
+        parent_empty.location = (2.0, -3.0, 1.5)
+        parent_empty.rotation_euler = (0.0, 0.0, math.radians(45.0))
+        parent_empty.scale = (-1.0, 1.0, 1.0)
+        bpy.context.scene.collection.objects.link(parent_empty)
+
+        rig_cam_data = bpy.data.cameras.new("RigPersp")
+        rig_cam_data.type = "PERSP"
+        rig_cam_data.sensor_fit = "AUTO"
+        rig_cam_data.lens = 35.0
+        rig_cam = bpy.data.objects.new("RigPersp", rig_cam_data)
+        rig_cam.parent = parent_empty
+        rig_cam.location = (1.0, 0.5, 0.25)
+        rig_cam.rotation_euler = (math.radians(70.0), 0.0, math.radians(15.0))
+        scenes_coll.objects.link(rig_cam)
+
+        ortho_cam_data = bpy.data.cameras.new("AutoOrtho")
+        ortho_cam_data.type = "ORTHO"
+        ortho_cam_data.sensor_fit = "AUTO"
+        ortho_cam_data.ortho_scale = 8.0
+        ortho_cam = bpy.data.objects.new("AutoOrtho", ortho_cam_data)
+        ortho_cam.location = (0.0, 0.0, 10.0)
+        scenes_coll.objects.link(ortho_cam)
+
+        hidden_cam_data = bpy.data.cameras.new("HiddenCam")
+        hidden_cam = bpy.data.objects.new("HiddenCam", hidden_cam_data)
+        scenes_coll.objects.link(hidden_cam)
+        hidden_cam.hide_set(True)
+
+        bpy.context.view_layer.update()
+
+        # Compute expected vertical FOV & ortho height directly from Blender's view_frame.
+        vf_p = rig_cam_data.view_frame(scene=bpy.context.scene)
+        want_fov = math.degrees(
+            2.0 * math.atan2((max(v.y for v in vf_p) - min(v.y for v in vf_p)) * 0.5, abs(vf_p[0].z))
+        )
+        vf_o = ortho_cam_data.view_frame(scene=bpy.context.scene)
+        want_ortho_in = (max(v.y for v in vf_o) - min(v.y for v in vf_o)) * METRES_TO_INCHES
+        rig_mw = rig_cam.matrix_world.copy()
+        want_rig_eye = tuple(c * METRES_TO_INCHES for c in rig_mw.translation)
+        want_rig_fwd = -(rig_mw.to_3x3() @ mathutils.Vector((0.0, 0.0, 1.0))).normalized()
+        want_rig_up_raw = rig_mw.to_3x3() @ mathutils.Vector((0.0, 1.0, 0.0))
+        want_rig_up = (want_rig_up_raw - want_rig_fwd * want_rig_up_raw.dot(want_rig_fwd)).normalized()
+
+        out_auto = os.path.join(tmp, "blender_cams.skp")
+        export_skp.export_skp(out_auto, bpy.context)
+        parsed_auto = openskp.SkpFile.open(out_auto).parse()
+        assert [p.name for p in parsed_auto.pages] == ["RigPersp", "AutoOrtho"], [
+            p.name for p in parsed_auto.pages
+        ]
+        p_rig, p_ortho = parsed_auto.pages
+        assert not p_rig.parallel
+        assert vdist(p_rig.eye, want_rig_eye) < 1e-2, (p_rig.eye, want_rig_eye)
+        got_rig_fwd = unit(tuple(t - e for t, e in zip(p_rig.target, p_rig.eye)))
+        assert vdist(got_rig_fwd, tuple(want_rig_fwd)) < 1e-4, (got_rig_fwd, tuple(want_rig_fwd))
+        got_rig_up = ortho_up(got_rig_fwd, p_rig.up)
+        assert vdist(got_rig_up, tuple(want_rig_up)) < 1e-4, (got_rig_up, tuple(want_rig_up))
+        assert abs(p_rig.fov - want_fov) < 1e-2, (p_rig.fov, want_fov)
+        assert p_ortho.parallel
+        assert abs(p_ortho.ortho_height - want_ortho_in) < 1e-2, (p_ortho.ortho_height, want_ortho_in)
+
+        # Explicit selection: cube only -> 0 scenes; cube + AutoOrtho -> 1 scene.
+        cube.select_set(True)
+        out_sel0 = os.path.join(tmp, "sel_no_cams.skp")
+        export_skp.export_skp(out_sel0, bpy.context)
+        assert len(openskp.SkpFile.open(out_sel0).parse().pages) == 0
+
+        ortho_cam.select_set(True)
+        out_sel1 = os.path.join(tmp, "sel_one_cam.skp")
+        export_skp.export_skp(out_sel1, bpy.context)
+        parsed_sel1 = openskp.SkpFile.open(out_sel1).parse()
+        assert [p.name for p in parsed_sel1.pages] == ["AutoOrtho"], [p.name for p in parsed_sel1.pages]
+
+    _reset_clean_scene()
+    print("test_export_scenes: OK")
+
+
 if __name__ == "__main__":
     main()
     test_layer_export()
@@ -2257,3 +3315,7 @@ if __name__ == "__main__":
     test_faces_the_writer_rejects_are_split_not_dropped()
     test_export_reads_shader_node_group_colours_and_textures()
     test_export_joins_triangles_and_writes_textures()
+    test_export_front_and_back_paint()
+    test_export_same_paint_on_both_sides()
+    test_export_loose_edges_and_curves()
+    test_export_scenes()
