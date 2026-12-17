@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
 - feat(import): add **Preserve Quads** option (`preserve_quads`, off by default) to reconstruct quads from QuadFace Tools diagonals and planar 4-sided SketchUp faces when both triangles share a material (#61)
-- fix(import): placed parts no longer cover the model in black crosses. Blender drew each one as a cross of 1 m to each side; they are 1 cm now (freecad-openskp#62)
+- fix(import): placed parts no longer cover the model in black crosses. Blender drew each one as a cross of 1 m to each side; they are 1 cm now (freecad-openskp#62) (#67)
 
 ## [0.9.0] - 2026-12-16
 
