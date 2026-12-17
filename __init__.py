@@ -128,11 +128,16 @@ class EXPORT_OT_openskp(bpy.types.Operator, ExportHelper):
             if stats.get("instances_written")
             else ""
         )
-        skipped_note = (
-            f", {stats['faces_skipped']} faces skipped" if stats.get("faces_skipped") else ""
-        )
+        skipped_parts = []
+        if stats.get("faces_skipped"):
+            skipped_parts.append(f"{stats['faces_skipped']} faces skipped")
+        if stats.get("scenes_skipped"):
+            skipped_parts.append(f"{stats['scenes_skipped']} scenes skipped")
+        if stats.get("annotations_skipped"):
+            skipped_parts.append(f"{stats['annotations_skipped']} annotations skipped")
+        skipped_note = f", {', '.join(skipped_parts)}" if skipped_parts else ""
         self.report(
-            {"WARNING"} if stats.get("faces_skipped") else {"INFO"},
+            {"WARNING"} if skipped_parts else {"INFO"},
             f"Exported {stats['faces_written']} faces{comp_note} "
             f"({stats['objects_skipped']} objects skipped{skipped_note})",
         )

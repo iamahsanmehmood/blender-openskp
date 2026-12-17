@@ -118,7 +118,7 @@ bpy.ops.export_scene.openskp(filepath="/path/to/out.skp")
 | **Front and back paint** | Both sides, in one `Front \| Back` material | Both sides, including separate front and back textures and UVs |
 | **Tags** (layers) | One collection per tag; hidden tags import hidden | Each object's collection becomes its tag |
 | **Scenes** | Cameras in a `Scenes` collection, perspective or parallel; the first is the active camera | Cameras in a `Scenes` collection become SketchUp scenes, with position, direction, up vector, projection, FOV and order |
-| **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Not exported |
+| **Texts and dimensions** | Optional, see [Import Annotations](#import-options) | Imported texts and linear dimensions, with their tags, leaders, offsets and custom labels |
 | **Modifiers** | | Active modifiers, including Geometry Nodes, are applied |
 | **Units** | Inches to metres | Metres to inches |
 
@@ -238,6 +238,9 @@ A few details:
 - **Scenes:** visible cameras in a `Scenes` collection become SketchUp scene
   tabs in collection order, keeping perspective or parallel projection, field
   of view or orthographic height, and camera orientation.
+- **Texts and dimensions:** imported SketchUp texts and linear dimensions (from
+  **Import Annotations**) are written back with their tag, leader vector,
+  dimension offset, custom label and owning component.
 - **File version:** SketchUp 2017 format, which opens in SketchUp 2017 and
   every later version.
 
@@ -246,7 +249,7 @@ A few details:
 **Export:**
 
 - Doesn't write yet: SketchUp's colorize tint (a tinted texture is written as
-  its average colour), soft and smooth edges, and texts and dimensions.
+  its average colour) and soft and smooth edges.
 - Separate loose lines that meet end to end in Blender are written as one
   SketchUp curve, because Blender doesn't record which lines were a curve.
 
