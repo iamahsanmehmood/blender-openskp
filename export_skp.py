@@ -1799,6 +1799,197 @@ def _is_sketchup_hidden(obj) -> bool:
     return bool(obj.get("sketchup_hidden")) and (obj.hide_viewport or obj.hide_get())
 
 
+def _is_imported_text_annotation(obj) -> bool:
+    return (
+        obj.type == "FONT"
+        and obj.data is not None
+        and obj.get("sketchup_annotation") in ("leader_text", "point_text")
+    )
+
+
+def _is_imported_dimension_annotation(obj) -> bool:
+    return (
+        obj.type == "CURVE"
+        and obj.data is not None
+        and obj.get("sketchup_annotation") == "dimension_line"
+    )
+
+
+def _is_imported_annotation(obj) -> bool:
+    return _is_imported_text_annotation(obj) or _is_imported_dimension_annotation(obj)
+
+
+def _read_vec3_prop(raw):
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    try:
+        vals = tuple(float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if len(vals) != 3 or not all(math.isfinite(v) for v in vals):
+        return None
+    return mathutils.Vector(vals)
+
+
+def _format_imported_dim_label(raw_text: str, dist_m: float) -> str:
+    num = f"{dist_m:.4f}".rstrip("0").rstrip(".")
+    formatted = f"{num or '0'} m"
+    stripped = (raw_text or "").strip()
+    if not stripped:
+        return formatted
+    if "<>" in raw_text:
+        return raw_text.replace("<>", formatted).strip()
+    return stripped
+
+
+def _extract_text_annotation(obj, inv_skp_m, layer_name, hidden):
+    """Converts one imported Blender text annotation into
+    ``(text_str, point_in, leader_in, display_leader, layer_name, hidden)``,
+    transformed into the owning definition's local SketchUp inches (or world
+    inches when ``inv_skp_m`` is ``None``)."""
+    if not _is_imported_text_annotation(obj):
+        return None
+    text_str = str(obj.data.body or "")
+    kind = obj.get("sketchup_annotation")
+    label_world_m = obj.matrix_world.translation.copy()
+    if kind == "leader_text":
+        anchor_prop = _read_vec3_prop(obj.get("sketchup_anchor_m"))
+        anchor_world_m = anchor_prop if anchor_prop is not None else label_world_m
+    else:
+        anchor_world_m = label_world_m
+
+    if inv_skp_m is not None:
+        anchor_local_m = inv_skp_m @ anchor_world_m
+        label_local_m = inv_skp_m @ label_world_m
+    else:
+        anchor_local_m = anchor_world_m
+        label_local_m = label_world_m
+
+    point_in = (
+        float(anchor_local_m.x * METRES_TO_INCHES),
+        float(anchor_local_m.y * METRES_TO_INCHES),
+        float(anchor_local_m.z * METRES_TO_INCHES),
+    )
+    leader_vec = (label_local_m - anchor_local_m) * METRES_TO_INCHES
+    display_leader = (kind == "leader_text") and (leader_vec.length > 1e-6)
+    leader_in = (
+        (float(leader_vec.x), float(leader_vec.y), float(leader_vec.z))
+        if display_leader
+        else (0.0, 0.0, 0.0)
+    )
+    if not all(math.isfinite(c) for c in point_in + leader_in):
+        return None
+    return (text_str, point_in, leader_in, display_leader, layer_name, bool(hidden))
+
+
+def _extract_dimension_annotation(line_obj, children_of, inv_skp_m, layer_name, hidden):
+    """Converts one imported Blender linear-dimension pair into
+    ``(p1_in, p2_in, offset_in, text_override, layer_name, hidden)``,
+    transformed into the owning definition's local SketchUp inches (or world
+    inches when ``inv_skp_m`` is ``None``)."""
+    if not _is_imported_dimension_annotation(line_obj):
+        return None
+    splines = list(line_obj.data.splines)
+    mw = line_obj.matrix_world
+    if len(splines) >= 3 and len(splines[1].points) >= 2 and len(splines[2].points) >= 2:
+        p1_world_m = mw @ mathutils.Vector(splines[1].points[0].co[:3])
+        d1_world_m = mw @ mathutils.Vector(splines[1].points[1].co[:3])
+        p2_world_m = mw @ mathutils.Vector(splines[2].points[0].co[:3])
+        offset_world_m = d1_world_m - p1_world_m
+    elif len(splines) >= 1 and len(splines[0].points) >= 2:
+        p1_world_m = mw @ mathutils.Vector(splines[0].points[0].co[:3])
+        p2_world_m = mw @ mathutils.Vector(splines[0].points[1].co[:3])
+        offset_world_m = mathutils.Vector((0.0, 0.0, 0.0))
+    else:
+        p1_world_m = _read_vec3_prop(line_obj.get("sketchup_start_m"))
+        p2_world_m = _read_vec3_prop(line_obj.get("sketchup_end_m"))
+        if p1_world_m is None or p2_world_m is None:
+            return None
+        offset_world_m = mathutils.Vector((0.0, 0.0, 0.0))
+
+    if inv_skp_m is not None:
+        p1_local_m = inv_skp_m @ p1_world_m
+        p2_local_m = inv_skp_m @ p2_world_m
+        d1_local_m = inv_skp_m @ (p1_world_m + offset_world_m)
+        offset_local_m = d1_local_m - p1_local_m
+    else:
+        p1_local_m = p1_world_m
+        p2_local_m = p2_world_m
+        offset_local_m = offset_world_m
+
+    if (p2_local_m - p1_local_m).length <= 1e-9:
+        return None
+
+    p1_in = (
+        float(p1_local_m.x * METRES_TO_INCHES),
+        float(p1_local_m.y * METRES_TO_INCHES),
+        float(p1_local_m.z * METRES_TO_INCHES),
+    )
+    p2_in = (
+        float(p2_local_m.x * METRES_TO_INCHES),
+        float(p2_local_m.y * METRES_TO_INCHES),
+        float(p2_local_m.z * METRES_TO_INCHES),
+    )
+    offset_in = (
+        float(offset_local_m.x * METRES_TO_INCHES),
+        float(offset_local_m.y * METRES_TO_INCHES),
+        float(offset_local_m.z * METRES_TO_INCHES),
+    )
+    if not all(math.isfinite(c) for c in p1_in + p2_in + offset_in):
+        return None
+    if math.hypot(*offset_in) <= 1e-4:
+        offset_in = (0.0, 0.0, 0.0)
+
+    text_override = ""
+    for ch in children_of(line_obj):
+        if ch.type == "FONT" and ch.data is not None and ch.get("sketchup_annotation") == "dimension_text":
+            raw_override = str(ch.get("sketchup_text_override", "") or "")
+            try:
+                orig_dist_m = float(ch.get("sketchup_distance_m", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                orig_dist_m = 0.0
+            body = str(ch.data.body or "")
+            if body == _format_imported_dim_label(raw_override, orig_dist_m):
+                text_override = raw_override
+            else:
+                text_override = body
+            break
+
+    return (p1_in, p2_in, offset_in, text_override, layer_name, bool(hidden))
+
+
+def _texts_approx_equal(texts_a, texts_b, tol: float = 1e-2) -> bool:
+    if len(texts_a) != len(texts_b):
+        return False
+
+    def sort_key(t):
+        s, p, ld, dl, ln, hid = t
+        return (s, ln or "", dl, hid, round(p[0], 1), round(p[1], 1), round(p[2], 1))
+
+    for a, b in zip(sorted(texts_a, key=sort_key), sorted(texts_b, key=sort_key)):
+        if a[0] != b[0] or a[3] != b[3] or a[4] != b[4] or a[5] != b[5]:
+            return False
+        if any(abs(x - y) > tol for x, y in zip(a[1] + a[2], b[1] + b[2])):
+            return False
+    return True
+
+
+def _dims_approx_equal(dims_a, dims_b, tol: float = 1e-2) -> bool:
+    if len(dims_a) != len(dims_b):
+        return False
+
+    def sort_key(d):
+        p1, p2, ov, txt, ln, hid = d
+        return (txt, ln or "", hid, round(p1[0], 1), round(p1[1], 1), round(p1[2], 1), round(p2[0], 1))
+
+    for a, b in zip(sorted(dims_a, key=sort_key), sorted(dims_b, key=sort_key)):
+        if a[3] != b[3] or a[4] != b[4] or a[5] != b[5]:
+            return False
+        if any(abs(x - y) > tol for x, y in zip(a[0] + a[1] + a[2], b[0] + b[1] + b[2])):
+            return False
+    return True
+
+
 def _world_relative_fallback(ancestor_obj, desc_obj):
     inv = _try_invert(ancestor_obj.matrix_world)
     if inv is not None:
@@ -1870,8 +2061,11 @@ def export_skp(filepath, context):
                 lst.append(cname)
 
     record_coll_tree(context.scene.collection)
+    parent_coll_by_name = {}
     for c in bpy.data.collections:
         record_coll_tree(c)
+        for ch_coll in c.children:
+            parent_coll_by_name.setdefault(ch_coll.name, c.name)
 
     shown_coll_names = _shown_collection_names(context.view_layer)
 
@@ -1912,15 +2106,36 @@ def export_skp(filepath, context):
         o for o in context.selected_objects
         if o.type == "MESH" or _is_collection_empty(o) or _is_group_empty(o)
     ]
+    selected_annots = []
+    seen_sel_annot_ptrs = set()
+    for o in context.selected_objects:
+        ann = None
+        if _is_imported_annotation(o):
+            ann = o
+        elif (
+            o.get("sketchup_annotation") == "dimension_text"
+            and o.parent is not None
+            and _is_imported_dimension_annotation(o.parent)
+        ):
+            ann = o.parent
+        if ann is not None and ann.as_pointer() not in seen_sel_annot_ptrs:
+            seen_sel_annot_ptrs.add(ann.as_pointer())
+            selected_annots.append(ann)
+
     selected_ptrs = {o.as_pointer() for o in context.selected_objects}
-    explicit_selection = bool(selected_candidates)
-    if selected_candidates:
+    explicit_selection = bool(selected_candidates or selected_annots)
+    if explicit_selection:
         raw_candidates = selected_candidates
+        raw_annots = selected_annots
     else:
         raw_candidates = [
             o for o in context.scene.objects
             if (o.type == "MESH" or _is_collection_empty(o) or _is_group_empty(o))
             and (o.visible_get() or is_exported_hidden(o))
+        ]
+        raw_annots = [
+            o for o in context.scene.objects
+            if _is_imported_annotation(o) and (o.visible_get() or is_exported_hidden(o))
         ]
 
     # Expand hierarchy descendants under any included imported group Empty,
@@ -1929,6 +2144,8 @@ def export_skp(filepath, context):
     # intermediate group are never dropped.
     expanded = list(raw_candidates)
     seen_ptrs = {o.as_pointer() for o in expanded}
+    active_annots = list(raw_annots)
+    seen_annot_ptrs = {o.as_pointer() for o in active_annots}
 
     def is_child_included(ch, under_hidden=False) -> bool:
         if explicit_selection and ch.as_pointer() in selected_ptrs:
@@ -1942,18 +2159,33 @@ def export_skp(filepath, context):
     def add_group_descendants(parent_obj, under_hidden=False):
         under_hidden = under_hidden or is_exported_hidden(parent_obj)
         for ch in children_of(parent_obj):
-            if is_child_included(ch, under_hidden) and (
-                ch.type == "MESH" or _is_collection_empty(ch) or _is_group_empty(ch)
-            ):
+            if is_child_included(ch, under_hidden):
                 ptr = ch.as_pointer()
-                if ptr not in seen_ptrs:
-                    seen_ptrs.add(ptr)
-                    expanded.append(ch)
+                if ch.type == "MESH" or _is_collection_empty(ch) or _is_group_empty(ch):
+                    if ptr not in seen_ptrs:
+                        seen_ptrs.add(ptr)
+                        expanded.append(ch)
+                elif _is_imported_annotation(ch):
+                    if ptr not in seen_annot_ptrs:
+                        seen_annot_ptrs.add(ptr)
+                        active_annots.append(ch)
             add_group_descendants(ch, under_hidden)
+
+    def add_annotation_descendants(parent_obj, under_hidden=False):
+        under_hidden = under_hidden or is_exported_hidden(parent_obj)
+        for ch in children_of(parent_obj):
+            if is_child_included(ch, under_hidden) and _is_imported_annotation(ch):
+                ptr = ch.as_pointer()
+                if ptr not in seen_annot_ptrs:
+                    seen_annot_ptrs.add(ptr)
+                    active_annots.append(ch)
+            add_annotation_descendants(ch, under_hidden)
 
     for obj in list(raw_candidates):
         if _is_group_empty(obj):
             add_group_descendants(obj)
+        elif _is_collection_empty(obj) or obj.type == "MESH":
+            add_annotation_descendants(obj)
 
     # Identify all Collections referenced via collection-instance Empties
     # (including nested collection-instance Empties inside child collections).
@@ -2006,6 +2238,19 @@ def export_skp(filepath, context):
 
     top_items = [o for o in active_objs if not has_active_group_ancestor(o)]
 
+    stats = {
+        "faces_written": 0,
+        "faces_skipped": 0,
+        "scenes_skipped": 0,
+        "annotations_skipped": 0,
+        "objects_skipped": 0,
+        "objects_exported": 0,
+        "materials_written": 0,
+        "layers_written": 0,
+        "definitions_written": 0,
+        "instances_written": 0,
+    }
+
     scene_cameras = _collect_scene_cameras(
         context.view_layer,
         all_collection_names,
@@ -2016,6 +2261,8 @@ def export_skp(filepath, context):
     for cam_obj in scene_cameras:
         spec = _camera_to_skp_scene(cam_obj, context.scene, all_object_names)
         if spec is None:
+            stats["scenes_skipped"] += 1
+            print(f"openskp export: skipped scene {cam_obj.name!r}: degenerate camera transform")
             continue
         raw_hidden = cam_obj.get("sketchup_hidden_layers")
         if raw_hidden is None or isinstance(raw_hidden, (str, bytes)):
@@ -2026,17 +2273,6 @@ def export_skp(filepath, context):
             except TypeError:
                 hidden_names = ()
         scene_specs.append((*spec, hidden_names))
-
-    stats = {
-        "faces_written": 0,
-        "faces_skipped": 0,
-        "objects_skipped": 0,
-        "objects_exported": 0,
-        "materials_written": 0,
-        "layers_written": 0,
-        "definitions_written": 0,
-        "instances_written": 0,
-    }
 
     obj_layer_cache = {}
 
@@ -2056,11 +2292,58 @@ def export_skp(filepath, context):
             )
         return obj_layer_cache[cache_key]
 
+    def annotation_layer_of(obj):
+        """Resolves an annotation's SketchUp tag: ``import_skp`` places each
+        annotation inside ``<Tag>/Annotations``, so an ``Annotations``
+        subcollection walks up to its parent tag collection."""
+        for cname in user_colls_by_ptr.get(obj.as_pointer(), ()):
+            cur = cname
+            visited_c = set()
+            while cur is not None and cur not in visited_c:
+                visited_c.add(cur)
+                is_annot_sub = (
+                    cur in imported_meta_collections
+                    or (
+                        _strip_blender_dup_suffix(cur, all_collection_names) == "Annotations"
+                        and cur in parent_coll_by_name
+                    )
+                )
+                if is_annot_sub:
+                    cur = parent_coll_by_name.get(cur)
+                    continue
+                break
+            if cur is None or cur in (scene_collection_name, "Collection"):
+                continue
+            if cur in imported_roots or cur in source_collections or cur in imported_meta_collections:
+                continue
+            tag = (
+                _strip_blender_dup_suffix(cur, all_collection_names)
+                if cur in imported_tag_collections
+                else cur
+            )
+            return None if tag == "Layer0" else tag
+        return None
+
+    has_geom_subtree_cache = {}
+
+    def has_geometry_in_subtree(obj) -> bool:
+        ptr = obj.as_pointer()
+        if ptr in has_geom_subtree_cache:
+            return has_geom_subtree_cache[ptr]
+        for ch in children_of(obj):
+            if ch.type == "MESH" or _is_collection_empty(ch) or has_geometry_in_subtree(ch):
+                has_geom_subtree_cache[ptr] = True
+                return True
+        has_geom_subtree_cache[ptr] = False
+        return False
+
     def uses_skp_yup_frame(obj) -> bool:
         if obj.get("openskp_zup_frame", False):
             return False
         if _is_collection_empty(obj):
             return obj.instance_collection.name in source_collections
+        if _is_group_empty(obj) and not has_geometry_in_subtree(obj):
+            return False
         return "sketchup_definition" in obj
 
     def is_imported_curve_component_mesh(obj) -> bool:
@@ -2354,6 +2637,8 @@ def export_skp(filepath, context):
                 "faces": faces,
                 "polylines": polylines,
                 "children": [],
+                "texts": [],
+                "dims": [],
                 "max_radius_in": _compute_def_max_radius_in(faces, [], definitions, polylines),
             }
             def_order.append(def_key)
@@ -2405,6 +2690,8 @@ def export_skp(filepath, context):
             "faces": faces,
             "polylines": polylines,
             "children": [],
+            "texts": [],
+            "dims": [],
             "max_radius_in": _compute_def_max_radius_in(faces, [], definitions, polylines),
         }
         def_order.append(def_key)
@@ -2471,6 +2758,52 @@ def export_skp(filepath, context):
             extract_collection_own_geometry(coll)
         return coll_own_radius_cache[coll.name]
 
+    coll_body_cache = {}
+
+    def extract_collection_body(coll, extra_curve_coll=None):
+        cache_key = (coll.name, extra_curve_coll.name if extra_curve_coll is not None else None)
+        if cache_key in coll_body_cache:
+            return coll_body_cache[cache_key]
+        cmat = coll_coord_matrix(coll)
+        offset_mat = mathutils.Matrix.Translation(-coll.instance_offset)
+        own_containers = (coll.name,)
+        own_faces, own_polylines = extract_collection_own_geometry(coll)
+        faces = list(own_faces)
+        polylines = list(own_polylines)
+        if extra_curve_coll is not None:
+            _ef, extra_pl = extract_collection_own_geometry(extra_curve_coll)
+            polylines.extend(extra_pl)
+        children = []
+        for o in coll_objects(coll):
+            if _is_collection_empty(o):
+                child_coll = o.instance_collection
+                m_bl = cmat @ offset_mat @ o.matrix_world
+                child_cmat_inv = coll_coord_matrix(child_coll).inverted()
+                m_local = m_bl @ child_cmat_inv
+                o_layer = layer_of(o, own_containers)
+                if _try_invert(m_local) is None:
+                    flatten_collection_geometry(
+                        child_coll, m_bl, o_layer, faces, polylines, frozenset({coll.name})
+                    )
+                    continue
+                child_key = resolve_collection_def(child_coll)
+                if child_key is None:
+                    continue
+                child_base = definitions[child_key]["base_name"]
+                m3, tr = _matrix_to_skp_args(m_local)
+                is_imp = child_coll.name in source_collections or ("sketchup_definition" in o)
+                children.append((
+                    child_key,
+                    _instance_name_for(o, child_base, is_imported=is_imp, all_object_names=all_object_names),
+                    m3,
+                    tr,
+                    o_layer,
+                    False,
+                ))
+        body = (faces, polylines, children)
+        coll_body_cache[cache_key] = body
+        return body
+
     def resolve_collection_def(coll, extra_curve_coll=None):
         if coll is None:
             return None
@@ -2481,42 +2814,7 @@ def export_skp(filepath, context):
             return None
         visiting_colls.add(coll.name)
         try:
-            cmat = coll_coord_matrix(coll)
-            offset_mat = mathutils.Matrix.Translation(-coll.instance_offset)
-            own_containers = (coll.name,)
-            own_faces, own_polylines = extract_collection_own_geometry(coll)
-            faces = list(own_faces)
-            polylines = list(own_polylines)
-            if extra_curve_coll is not None:
-                _ef, extra_pl = extract_collection_own_geometry(extra_curve_coll)
-                polylines.extend(extra_pl)
-            children = []
-            for o in coll_objects(coll):
-                if _is_collection_empty(o):
-                    child_coll = o.instance_collection
-                    m_bl = cmat @ offset_mat @ o.matrix_world
-                    child_cmat_inv = coll_coord_matrix(child_coll).inverted()
-                    m_local = m_bl @ child_cmat_inv
-                    o_layer = layer_of(o, own_containers)
-                    if _try_invert(m_local) is None:
-                        flatten_collection_geometry(
-                            child_coll, m_bl, o_layer, faces, polylines, frozenset({coll.name})
-                        )
-                        continue
-                    child_key = resolve_collection_def(child_coll)
-                    if child_key is None:
-                        continue
-                    child_base = definitions[child_key]["base_name"]
-                    m3, tr = _matrix_to_skp_args(m_local)
-                    is_imp = child_coll.name in source_collections or ("sketchup_definition" in o)
-                    children.append((
-                        child_key,
-                        _instance_name_for(o, child_base, is_imported=is_imp, all_object_names=all_object_names),
-                        m3,
-                        tr,
-                        o_layer,
-                        False,
-                    ))
+            faces, polylines, children = extract_collection_body(coll, extra_curve_coll=extra_curve_coll)
             if not faces and not polylines and not children:
                 coll_def_cache[cache_key] = None
                 return None
@@ -2525,9 +2823,11 @@ def export_skp(filepath, context):
             definitions[def_key] = {
                 "base_name": base_name,
                 "name": alloc_def_name(base_name),
-                "faces": faces,
-                "polylines": polylines,
-                "children": children,
+                "faces": list(faces),
+                "polylines": list(polylines),
+                "children": list(children),
+                "texts": [],
+                "dims": [],
                 "max_radius_in": _compute_def_max_radius_in(faces, children, definitions, polylines),
             }
             def_order.append(def_key)
@@ -2535,6 +2835,181 @@ def export_skp(filepath, context):
             return def_key
         finally:
             visiting_colls.discard(coll.name)
+
+    # Count how many top-level Empties reference each ROOT_MODEL mesh or lines
+    # collection so a single unmoved ROOT_MODEL Empty from import_skp exports
+    # as loose root geometry.
+    root_model_top_empties = [
+        o for o in top_items
+        if _is_collection_empty(o)
+        and o.instance_collection.name in source_collections
+        and not _is_lines_name(o.instance_collection.name)
+        and collection_base_name(o.instance_collection) == "ROOT_MODEL"
+        and bool(extract_collection_own_geometry(o.instance_collection)[0])
+    ]
+    unwrapped_root_model_ptr = None
+    if len(root_model_top_empties) == 1:
+        rm_obj = root_model_top_empties[0]
+        rm_coll = rm_obj.instance_collection
+        if (
+            layer_of(rm_obj) is None
+            and _is_identity_matrix(empty_skp_world_matrix(rm_obj), radius_in=collection_own_radius_in(rm_coll))
+        ):
+            unwrapped_root_model_ptr = rm_obj.as_pointer()
+
+    root_model_curve_empties = [
+        o for o in top_items
+        if _is_collection_empty(o)
+        and o.instance_collection.name in source_collections
+        and _is_lines_name(o.instance_collection.name)
+        and collection_base_name(o.instance_collection) == "ROOT_MODEL"
+        and bool(extract_collection_own_geometry(o.instance_collection)[1])
+    ]
+    unwrapped_root_model_curve_ptr = None
+    if len(root_model_curve_empties) == 1:
+        rmc_obj = root_model_curve_empties[0]
+        rmc_coll = rmc_obj.instance_collection
+        if _is_identity_matrix(empty_skp_world_matrix(rmc_obj), radius_in=collection_own_radius_in(rmc_coll)):
+            unwrapped_root_model_curve_ptr = rmc_obj.as_pointer()
+
+    consumed_curve_to_mesh_ptr = {
+        cobj.as_pointer(): mptr for mptr, cobj in paired_curve_by_mesh_ptr.items()
+    }
+    active_component_ptrs = {
+        o.as_pointer()
+        for o in active_objs
+        if (_is_group_empty(o) or _is_collection_empty(o) or is_linked_component_mesh(o))
+        and o.as_pointer() not in (unwrapped_root_model_ptr, unwrapped_root_model_curve_ptr)
+        and o.as_pointer() not in consumed_curve_ptrs
+    }
+    owned_annots_by_owner_ptr = {}
+    root_annot_objs = []
+    for ann in active_annots:
+        owner_ptr = None
+        p = ann.parent
+        while p is not None:
+            pptr = p.as_pointer()
+            if pptr in consumed_curve_to_mesh_ptr:
+                pptr = consumed_curve_to_mesh_ptr[pptr]
+            if pptr in active_component_ptrs:
+                owner_ptr = pptr
+                break
+            p = p.parent
+        if owner_ptr is not None:
+            owned_annots_by_owner_ptr.setdefault(owner_ptr, []).append(ann)
+        else:
+            root_annot_objs.append(ann)
+
+    def extract_owned_annotations(annot_objs, inv_skp_m):
+        texts = []
+        dims = []
+        for ann in annot_objs:
+            a_layer = annotation_layer_of(ann)
+            a_hidden = is_exported_hidden(ann)
+            if _is_imported_text_annotation(ann):
+                item = _extract_text_annotation(ann, inv_skp_m, a_layer, a_hidden)
+                if item is not None:
+                    texts.append(item)
+            elif _is_imported_dimension_annotation(ann):
+                item = _extract_dimension_annotation(ann, children_of, inv_skp_m, a_layer, a_hidden)
+                if item is not None:
+                    dims.append(item)
+        return texts, dims
+
+    annot_coll_defs_by_bucket = {}
+    annot_mesh_defs_by_bucket = {}
+
+    def resolve_collection_def_for_obj(obj, extra_curve_coll=None):
+        coll = obj.instance_collection
+        own_annots = owned_annots_by_owner_ptr.get(obj.as_pointer())
+        if not own_annots:
+            return resolve_collection_def(coll, extra_curve_coll=extra_curve_coll)
+        m_inv = _try_invert(empty_skp_world_matrix(obj))
+        if m_inv is None:
+            return resolve_collection_def(coll, extra_curve_coll=extra_curve_coll)
+        texts, dims = extract_owned_annotations(own_annots, m_inv)
+        if not texts and not dims:
+            return resolve_collection_def(coll, extra_curve_coll=extra_curve_coll)
+        if coll is None or coll.name in visiting_colls:
+            return None
+        visiting_colls.add(coll.name)
+        try:
+            faces, polylines, children = extract_collection_body(coll, extra_curve_coll=extra_curve_coll)
+        finally:
+            visiting_colls.discard(coll.name)
+        extra_name = extra_curve_coll.name if extra_curve_coll is not None else None
+        bucket_key = (coll.name, extra_name, len(texts), len(dims))
+        for existing_key in annot_coll_defs_by_bucket.get(bucket_key, ()):
+            edef = definitions[existing_key]
+            if _texts_approx_equal(texts, edef["texts"]) and _dims_approx_equal(dims, edef["dims"]):
+                return existing_key
+        base_name = collection_base_name(coll)
+        def_key = ("coll_annot", len(definitions))
+        definitions[def_key] = {
+            "base_name": base_name,
+            "name": alloc_def_name(base_name),
+            "faces": list(faces),
+            "polylines": list(polylines),
+            "children": list(children),
+            "texts": texts,
+            "dims": dims,
+            "max_radius_in": _compute_def_max_radius_in(faces, children, definitions, polylines),
+        }
+        def_order.append(def_key)
+        annot_coll_defs_by_bucket.setdefault(bucket_key, []).append(def_key)
+        return def_key
+
+    def resolve_linked_mesh_def_for_obj(obj):
+        own_annots = owned_annots_by_owner_ptr.get(obj.as_pointer())
+        if not own_annots:
+            return resolve_linked_mesh_def(obj)
+        m_inv = _try_invert(empty_skp_world_matrix(obj))
+        if m_inv is None:
+            return resolve_linked_mesh_def(obj)
+        texts, dims = extract_owned_annotations(own_annots, m_inv)
+        if not texts and not dims:
+            return resolve_linked_mesh_def(obj)
+        local_polys, local_polylines, local_skipped, mats = _get_mesh_geometry_and_materials(
+            obj, depsgraph, local_mesh_cache
+        )
+        specs = [cached_material_spec(m) for m in mats]
+        faces, polylines, area_skipped = _local_geom_to_inches(local_polys, local_polylines, specs, None)
+        paired_curve = paired_curve_by_mesh_ptr.get(obj.as_pointer())
+        if paired_curve is not None:
+            _pp, pc_local_pl, _ps, _pm = _get_mesh_geometry_and_materials(
+                paired_curve, depsgraph, local_mesh_cache
+            )
+            if pc_local_pl:
+                to_in = lambda co: (co.x * METRES_TO_INCHES, co.y * METRES_TO_INCHES, co.z * METRES_TO_INCHES)  # noqa: E731
+                for pts, closed in _polylines_to_inches(pc_local_pl, to_in):
+                    polylines.append((pts, closed, None))
+        base_name = linked_mesh_base_name(obj)
+        bucket_key = (
+            base_name,
+            _faces_exact_key(faces),
+            _polylines_exact_key(polylines),
+            len(texts),
+            len(dims),
+        )
+        for existing_key in annot_mesh_defs_by_bucket.get(bucket_key, ()):
+            edef = definitions[existing_key]
+            if _texts_approx_equal(texts, edef["texts"]) and _dims_approx_equal(dims, edef["dims"]):
+                return existing_key
+        stats["faces_skipped"] += local_skipped + area_skipped
+        def_key = ("mesh_annot", len(definitions))
+        definitions[def_key] = {
+            "base_name": base_name,
+            "name": alloc_def_name(base_name),
+            "faces": faces,
+            "polylines": polylines,
+            "children": [],
+            "texts": texts,
+            "dims": dims,
+            "max_radius_in": _compute_def_max_radius_in(faces, [], definitions, polylines),
+        }
+        def_order.append(def_key)
+        annot_mesh_defs_by_bucket.setdefault(bucket_key, []).append(def_key)
+        return def_key
 
     group_defs_by_bucket = {}
 
@@ -2565,11 +3040,37 @@ def export_skp(filepath, context):
         own_r = collection_own_radius_in(ch.instance_collection)
         return _is_identity_matrix(relative_skp_matrix(grp_obj, ch), radius_in=own_r)
 
-    def flatten_group_subtree(grp_obj, prefix_to_grp_bl, fallback_layer, out_faces, out_polylines):
+    def flatten_group_subtree(
+        grp_obj,
+        prefix_to_grp_bl,
+        fallback_layer,
+        out_faces,
+        out_polylines,
+        out_texts=None,
+        out_dims=None,
+        inv_target_m=None,
+    ):
         """Flattens ``grp_obj``'s active subtree into ``out_faces`` /
         ``out_polylines`` using ``prefix_to_grp_bl``, walking through inactive
         intermediate group Empties so active descendants below them are preserved."""
         added = 0
+
+        def append_owned_annots(owner_obj):
+            nonlocal added
+            if out_texts is None and out_dims is None:
+                return
+            own_a = owned_annots_by_owner_ptr.get(owner_obj.as_pointer())
+            if not own_a:
+                return
+            ts, ds = extract_owned_annotations(own_a, inv_target_m)
+            if out_texts is not None:
+                out_texts.extend(ts)
+                added += len(ts)
+            if out_dims is not None:
+                out_dims.extend(ds)
+                added += len(ds)
+
+        append_owned_annots(grp_obj)
 
         def walk_sub(parent_obj):
             nonlocal added
@@ -2580,10 +3081,18 @@ def export_skp(filepath, context):
                         continue
                     m_ch_bl = prefix_to_grp_bl @ _parent_relative_blender_matrix(grp_obj, ch)
                     added += flatten_group_subtree(
-                        ch, m_ch_bl, layer_of(ch) or fallback_layer, out_faces, out_polylines
+                        ch,
+                        m_ch_bl,
+                        layer_of(ch) or fallback_layer,
+                        out_faces,
+                        out_polylines,
+                        out_texts,
+                        out_dims,
+                        inv_target_m,
                     )
                     continue
                 if ch.as_pointer() in active_ptrs:
+                    append_owned_annots(ch)
                     m_ch_bl = prefix_to_grp_bl @ _parent_relative_blender_matrix(grp_obj, ch)
                     ch_layer = layer_of(ch) or fallback_layer
                     if ch.type == "MESH" and ch.data is not None:
@@ -2607,7 +3116,8 @@ def export_skp(filepath, context):
 
     def resolve_group_def(grp_obj):
         m_grp = empty_skp_world_matrix(grp_obj)
-        if _try_invert(m_grp) is None:
+        m_grp_inv = _try_invert(m_grp)
+        if m_grp_inv is None:
             return None
         def_base_name = grp_obj.get("sketchup_definition") or grp_obj.name or "Group"
         grp_layer = layer_of(grp_obj)
@@ -2615,6 +3125,9 @@ def export_skp(filepath, context):
         faces = []
         polylines = []
         children = []
+        texts, dims = extract_owned_annotations(
+            owned_annots_by_owner_ptr.get(grp_obj.as_pointer(), ()), m_grp_inv
+        )
         claimed_own_faces = False
         claimed_own_lines = False
 
@@ -2629,7 +3142,7 @@ def export_skp(filepath, context):
                     ch_layer = layer_of(ch)
                     if _try_invert(m_rel) is None:
                         m_rel_bl = relative_mesh_matrix(grp_obj, ch)
-                        flatten_group_subtree(ch, m_rel_bl, ch_layer, faces, polylines)
+                        flatten_group_subtree(ch, m_rel_bl, ch_layer, faces, polylines, texts, dims, m_grp_inv)
                         continue
                     child_key = resolve_group_def(ch)
                     if child_key is None:
@@ -2661,9 +3174,19 @@ def export_skp(filepath, context):
                             if own_polylines:
                                 polylines.extend(own_polylines)
                                 claimed_own_lines = True
+                            own_a = owned_annots_by_owner_ptr.get(ch.as_pointer())
+                            if own_a:
+                                ts, ds = extract_owned_annotations(own_a, m_grp_inv)
+                                texts.extend(ts)
+                                dims.extend(ds)
                             walk_group_children(ch)
                             continue
                         if is_lines_ch:
+                            own_a = owned_annots_by_owner_ptr.get(ch.as_pointer())
+                            if own_a:
+                                ts, ds = extract_owned_annotations(own_a, m_grp_inv)
+                                texts.extend(ts)
+                                dims.extend(ds)
                             walk_group_children(ch)
                             continue
 
@@ -2679,9 +3202,14 @@ def export_skp(filepath, context):
                                 flatten_collection_geometry(
                                     paired_c.instance_collection, m_rel_bl, ch_layer, faces, polylines
                                 )
+                            own_a = owned_annots_by_owner_ptr.get(ch.as_pointer())
+                            if own_a:
+                                ts, ds = extract_owned_annotations(own_a, m_grp_inv)
+                                texts.extend(ts)
+                                dims.extend(ds)
                         else:
-                            child_key = resolve_collection_def(
-                                child_coll,
+                            child_key = resolve_collection_def_for_obj(
+                                ch,
                                 extra_curve_coll=paired_c.instance_collection if paired_c is not None else None,
                             )
                             if child_key is not None:
@@ -2745,8 +3273,13 @@ def export_skp(filepath, context):
                                 )
                                 for pts, closed in pc_pl:
                                     polylines.append((pts, closed, ch_layer))
+                            own_a = owned_annots_by_owner_ptr.get(ch.as_pointer())
+                            if own_a:
+                                ts, ds = extract_owned_annotations(own_a, m_grp_inv)
+                                texts.extend(ts)
+                                dims.extend(ds)
                         else:
-                            child_key = resolve_linked_mesh_def(ch)
+                            child_key = resolve_linked_mesh_def_for_obj(ch)
                             if child_key is not None:
                                 m3, tr = _matrix_to_skp_args(m_rel)
                                 child_base = definitions[child_key]["base_name"]
@@ -2775,16 +3308,18 @@ def export_skp(filepath, context):
 
         walk_group_children(grp_obj)
 
-        if not faces and not polylines and not children:
+        if not faces and not polylines and not children and not texts and not dims:
             return None
 
-        bucket_key = (def_base_name, len(faces), len(polylines), len(children))
+        bucket_key = (def_base_name, len(faces), len(polylines), len(children), len(texts), len(dims))
         for existing_key in group_defs_by_bucket.get(bucket_key, ()):
             edef = definitions[existing_key]
             if (
                 _faces_approx_equal(faces, edef["faces"])
                 and _polylines_approx_equal(polylines, edef["polylines"])
                 and _children_approx_equal(children, edef["children"], definitions)
+                and _texts_approx_equal(texts, edef["texts"])
+                and _dims_approx_equal(dims, edef["dims"])
             ):
                 return existing_key
 
@@ -2795,37 +3330,20 @@ def export_skp(filepath, context):
             "faces": faces,
             "polylines": polylines,
             "children": children,
+            "texts": texts,
+            "dims": dims,
             "max_radius_in": _compute_def_max_radius_in(faces, children, definitions, polylines),
         }
         def_order.append(def_key)
         group_defs_by_bucket.setdefault(bucket_key, []).append(def_key)
         return def_key
 
-    # Count how many top-level Empties reference each ROOT_MODEL mesh or lines
-    # collection so a single unmoved ROOT_MODEL Empty from import_skp exports
-    # as loose root geometry.
-    root_model_top_empties = [
-        o for o in top_items
-        if _is_collection_empty(o)
-        and o.instance_collection.name in source_collections
-        and not _is_lines_name(o.instance_collection.name)
-        and collection_base_name(o.instance_collection) == "ROOT_MODEL"
-        and bool(extract_collection_own_geometry(o.instance_collection)[0])
-    ]
-    root_model_curve_empties = [
-        o for o in top_items
-        if _is_collection_empty(o)
-        and o.instance_collection.name in source_collections
-        and _is_lines_name(o.instance_collection.name)
-        and collection_base_name(o.instance_collection) == "ROOT_MODEL"
-        and bool(extract_collection_own_geometry(o.instance_collection)[1])
-    ]
-
     root_faces = []             # [(pts, mat_spec, layer_name)]
     hidden_root_faces = []      # the same, for placements hidden by SketchUp's Hide
     root_polylines = []         # [(pts, closed, layer_name)]
     hidden_root_polylines = []  # the same, for placements hidden by SketchUp's Hide
     root_instances = []         # [(def_key, inst_name, m3, tr, layer_name, hidden)]
+    root_texts, root_dims = extract_owned_annotations(root_annot_objs, None)
 
     for obj in top_items:
         obj_hidden = is_exported_hidden(obj)
@@ -2844,7 +3362,11 @@ def export_skp(filepath, context):
                         paired_c, paired_c.matrix_world, stats, depsgraph, local_mesh_cache, cached_material_spec
                     )
                     obj_pl.extend(pc_pl)
-                if obj_faces or obj_pl:
+                own_a = owned_annots_by_owner_ptr.get(obj.as_pointer())
+                ts, ds = extract_owned_annotations(own_a, None) if own_a else ([], [])
+                root_texts.extend(ts)
+                root_dims.extend(ds)
+                if obj_faces or obj_pl or ts or ds:
                     for pts, spec in obj_faces:
                         obj_root_faces.append((pts, spec, obj_layer))
                     for pts, closed in obj_pl:
@@ -2854,7 +3376,7 @@ def export_skp(filepath, context):
                     stats["objects_skipped"] += 1
                 continue
 
-            def_key = resolve_linked_mesh_def(obj)
+            def_key = resolve_linked_mesh_def_for_obj(obj)
             if def_key is None:
                 stats["objects_skipped"] += 1
                 continue
@@ -2892,12 +3414,7 @@ def export_skp(filepath, context):
             paired_c = paired_curve_by_mesh_ptr.get(obj.as_pointer())
             m_skp = empty_skp_world_matrix(obj)
             obj_layer = layer_of(obj)
-            if (
-                len(root_model_top_empties) == 1
-                and obj is root_model_top_empties[0]
-                and obj_layer is None
-                and _is_identity_matrix(m_skp, radius_in=collection_own_radius_in(coll))
-            ):
+            if obj.as_pointer() == unwrapped_root_model_ptr:
                 own_faces, own_pl = extract_collection_own_geometry(coll)
                 if not own_faces and not own_pl:
                     stats["objects_skipped"] += 1
@@ -2908,11 +3425,7 @@ def export_skp(filepath, context):
                     obj_root_polylines.append((pts, closed, p_layer))
                 stats["objects_exported"] += 1
                 continue
-            if (
-                len(root_model_curve_empties) == 1
-                and obj is root_model_curve_empties[0]
-                and _is_identity_matrix(m_skp, radius_in=collection_own_radius_in(coll))
-            ):
+            if obj.as_pointer() == unwrapped_root_model_curve_ptr:
                 _of, own_pl = extract_collection_own_geometry(coll)
                 if not own_pl:
                     stats["objects_skipped"] += 1
@@ -2934,14 +3447,20 @@ def export_skp(filepath, context):
                         obj_root_faces,
                         obj_root_polylines,
                     )
+                own_a = owned_annots_by_owner_ptr.get(obj.as_pointer())
+                if own_a:
+                    ts, ds = extract_owned_annotations(own_a, None)
+                    root_texts.extend(ts)
+                    root_dims.extend(ds)
+                    added += len(ts) + len(ds)
                 if added > 0:
                     stats["objects_exported"] += 1
                 else:
                     stats["objects_skipped"] += 1
                 continue
 
-            def_key = resolve_collection_def(
-                coll,
+            def_key = resolve_collection_def_for_obj(
+                obj,
                 extra_curve_coll=paired_c.instance_collection if paired_c is not None else None,
             )
             if def_key is None:
@@ -2964,7 +3483,7 @@ def export_skp(filepath, context):
             obj_layer = layer_of(obj)
             if _try_invert(m_skp) is None:
                 added = flatten_group_subtree(
-                    obj, obj.matrix_world, obj_layer, obj_root_faces, obj_root_polylines
+                    obj, obj.matrix_world, obj_layer, obj_root_faces, obj_root_polylines, root_texts, root_dims, None
                 )
                 if added > 0:
                     stats["objects_exported"] += 1
@@ -3132,15 +3651,66 @@ def export_skp(filepath, context):
             ensure_layer(lname)
         for _ck, _iname, _m3, _tr, lname, _hidden in definitions[dk]["children"]:
             ensure_layer(lname)
+        for _txt, _pt, _ld, _dl, lname, _hid in definitions[dk].get("texts", ()):
+            ensure_layer(lname)
+        for _p1, _p2, _ov, _txt, lname, _hid in definitions[dk].get("dims", ()):
+            ensure_layer(lname)
     for _pts, _spec, lname in root_faces + hidden_root_faces:
         ensure_layer(lname)
     for _pts, _closed, lname in root_polylines + hidden_root_polylines:
         ensure_layer(lname)
     for _dk, _iname, _m3, _tr, lname, _hidden in root_instances:
         ensure_layer(lname)
+    for _txt, _pt, _ld, _dl, lname, _hid in root_texts:
+        ensure_layer(lname)
+    for _p1, _p2, _ov, _txt, lname, _hid in root_dims:
+        ensure_layer(lname)
     for *_scene_fields, hidden_names in scene_specs:
         for lname in hidden_names:
             ensure_layer(lname)
+
+    def write_text_item(target, item):
+        text_str, point_in, leader_in, display_leader, lname, hidden = item
+        try:
+            target.add_text(
+                text_str,
+                point_in,
+                leader_in,
+                layer=layer_handle_by_name.get(lname) if lname else None,
+                hidden=hidden,
+                leader_type=2,
+                arrow_type=3 if display_leader else 0,
+                display_leader=display_leader,
+            )
+        except Exception as exc:  # noqa: BLE001
+            stats["annotations_skipped"] += 1
+            print(f"openskp export: skipped text {text_str!r}: {exc}")
+
+    def write_dim_item(target, item):
+        p1_in, p2_in, offset_in, text_override, lname, hidden = item
+        layer_h = layer_handle_by_name.get(lname) if lname else None
+        try:
+            if math.hypot(*offset_in) > 1e-4:
+                target.add_dimension(
+                    p1_in,
+                    p2_in,
+                    offset_vector=offset_in,
+                    layer=layer_h,
+                    hidden=hidden,
+                    text=text_override,
+                )
+            else:
+                target.add_dimension(
+                    p1_in,
+                    p2_in,
+                    offset=0.0,
+                    layer=layer_h,
+                    hidden=hidden,
+                    text=text_override,
+                )
+        except Exception as exc:  # noqa: BLE001
+            stats["annotations_skipped"] += 1
+            print(f"openskp export: skipped dimension {text_override!r}: {exc}")
 
     def_handles = {}
     for dk in ordered_defs:
@@ -3150,6 +3720,10 @@ def export_skp(filepath, context):
                 write_face(comp, face, spec, layer_handle_by_name.get(lname) if lname else None)
             for pts, closed, lname in dinfo["polylines"]:
                 write_polyline(comp, pts, closed, layer_handle_by_name.get(lname) if lname else None)
+            for item in dinfo.get("texts", ()):
+                write_text_item(comp, item)
+            for item in dinfo.get("dims", ()):
+                write_dim_item(comp, item)
             for child_key, inst_name, m3, tr, lname, hidden in dinfo["children"]:
                 comp.add_instance(
                     def_handles[child_key],
@@ -3170,6 +3744,11 @@ def export_skp(filepath, context):
     for polylines, hidden in ((root_polylines, False), (hidden_root_polylines, True)):
         for pts, closed, lname in polylines:
             write_polyline(builder, pts, closed, layer_handle_by_name.get(lname) if lname else None, hidden)
+
+    for item in root_texts:
+        write_text_item(builder, item)
+    for item in root_dims:
+        write_dim_item(builder, item)
 
     for dk, inst_name, m3, tr, lname, hidden in root_instances:
         builder.add_instance(
@@ -3206,8 +3785,9 @@ def export_skp(filepath, context):
                 ortho_height=ortho_h_in,
                 hidden_layers=hidden_handles,
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            stats["scenes_skipped"] += 1
+            print(f"openskp export: skipped scene {sname!r}: {exc}")
 
     stats["materials_written"] = len(material_handle_by_key)
     stats["layers_written"] = len(layer_handle_by_name)
@@ -3215,10 +3795,16 @@ def export_skp(filepath, context):
     with open(filepath, "wb") as f:
         f.write(builder.to_bytes())
 
+    extra_skipped = []
+    if stats["scenes_skipped"]:
+        extra_skipped.append(f"{stats['scenes_skipped']} scenes skipped")
+    if stats["annotations_skipped"]:
+        extra_skipped.append(f"{stats['annotations_skipped']} annotations skipped")
+    extra_note = f", {', '.join(extra_skipped)}" if extra_skipped else ""
     print(
         f"openskp export: {stats['objects_exported']} objects, "
         f"{stats['definitions_written']} definitions, {stats['instances_written']} instances, "
-        f"{stats['faces_written']} faces written, {stats['faces_skipped']} skipped, "
+        f"{stats['faces_written']} faces written, {stats['faces_skipped']} skipped{extra_note}, "
         f"{stats['materials_written']} materials, {stats['layers_written']} layers"
     )
     return stats

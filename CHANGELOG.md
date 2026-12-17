@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- feat(export): export imported SketchUp texts and linear dimensions via `add_text` and `add_dimension`, keeping their tag, leader vector, dimension offset, custom label and component placement
+- fix(export): count and log scenes that cannot be written instead of silently dropping them, and show skipped scenes in the export report message
+
 ## [0.10.0] - 2026-12-17
 
 - feat(import): add **Preserve Quads** option (`preserve_quads`, off by default) to reconstruct quads from QuadFace Tools diagonals and planar 4-sided SketchUp faces when both triangles share a material (#61)

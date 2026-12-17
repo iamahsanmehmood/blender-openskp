@@ -43,6 +43,8 @@ def main():
     assert stats == {
         "faces_written": 6,
         "faces_skipped": 0,
+        "scenes_skipped": 0,
+        "annotations_skipped": 0,
         "objects_skipped": 0,
         "objects_exported": 1,
         "materials_written": 0,
@@ -116,8 +118,8 @@ def test_layer_export():
     stats = export_skp.export_skp(out_path, bpy.context)
     print("layer export stats:", stats)
     assert stats == {
-        "faces_written": 18, "faces_skipped": 0, "objects_skipped": 0,
-        "objects_exported": 3, "materials_written": 0, "layers_written": 2,
+        "faces_written": 18, "faces_skipped": 0, "scenes_skipped": 0, "annotations_skipped": 0,
+        "objects_skipped": 0, "objects_exported": 3, "materials_written": 0, "layers_written": 2,
         "definitions_written": 0, "instances_written": 0,
     }, stats
 
@@ -187,8 +189,8 @@ def test_material_export():
     stats = export_skp.export_skp(out_path, bpy.context)
     print("material export stats:", stats)
     assert stats == {
-        "faces_written": 18, "faces_skipped": 0, "objects_skipped": 0,
-        "objects_exported": 3, "materials_written": 2, "layers_written": 0,
+        "faces_written": 18, "faces_skipped": 0, "scenes_skipped": 0, "annotations_skipped": 0,
+        "objects_skipped": 0, "objects_exported": 3, "materials_written": 2, "layers_written": 0,
         "definitions_written": 0, "instances_written": 0,
     }, stats
 
@@ -3300,6 +3302,369 @@ def test_export_scenes():
     print("test_export_scenes: OK")
 
 
+def test_export_reports_skipped_scenes():
+    """Verifies a scene camera that cannot be written (either degenerate
+    transform or rejected by ``builder.add_scene``) is counted in
+    ``stats['scenes_skipped']``, logged with its name and reason, and shown in
+    the Blender operator's export report message."""
+    import contextlib
+    import io
+    import tempfile
+    import openskp
+
+    addon_init = _load_module("__init__")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Degenerate camera (zero scale) -> counted and printed with name + reason.
+        _reset_clean_scene()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+        bpy.context.active_object.select_set(False)
+        scenes_coll = bpy.data.collections.new("Scenes")
+        bpy.context.scene.collection.children.link(scenes_coll)
+
+        bad_cam_data = bpy.data.cameras.new("BrokenCam")
+        bad_cam = bpy.data.objects.new("BrokenCam", bad_cam_data)
+        bad_cam.scale = (0.0, 0.0, 0.0)
+        scenes_coll.objects.link(bad_cam)
+
+        good_cam_data = bpy.data.cameras.new("GoodCam")
+        good_cam = bpy.data.objects.new("GoodCam", good_cam_data)
+        good_cam.location = (5.0, -5.0, 3.0)
+        scenes_coll.objects.link(good_cam)
+        bpy.context.view_layer.update()
+
+        buf = io.StringIO()
+        out1 = os.path.join(tmp, "skipped_degen.skp")
+        with contextlib.redirect_stdout(buf):
+            st1 = export_skp.export_skp(out1, bpy.context)
+        log1 = buf.getvalue()
+        assert st1["scenes_skipped"] == 1, st1
+        assert "BrokenCam" in log1 and "degenerate" in log1.lower(), log1
+        assert [p.name for p in openskp.SkpFile.open(out1).parse().pages] == ["GoodCam"]
+
+        # 2. builder.add_scene raising an error -> counted, logged with name & reason,
+        # and surfaced as WARNING in EXPORT_OT_openskp.execute.
+        orig_create = openskp.create
+
+        def failing_create(*args, **kwargs):
+            b = orig_create(*args, **kwargs)
+            orig_add_scene = b.add_scene
+
+            def wrapped_add_scene(name, *a, **kw):
+                if name == "GoodCam":
+                    raise openskp.SkpWriteError("forced scene failure")
+                return orig_add_scene(name, *a, **kw)
+
+            b.add_scene = wrapped_add_scene
+            return b
+
+        openskp.create = failing_create
+        try:
+            buf2 = io.StringIO()
+            out2 = os.path.join(tmp, "skipped_writer.skp")
+            with contextlib.redirect_stdout(buf2):
+                st2 = export_skp.export_skp(out2, bpy.context)
+            log2 = buf2.getvalue()
+            assert st2["scenes_skipped"] == 2, st2
+            assert "GoodCam" in log2 and "forced scene failure" in log2, log2
+
+            reports = []
+
+            class _DummyOp:
+                filepath = os.path.join(tmp, "skipped_op.skp")
+
+                def report(self, level, msg):
+                    reports.append((set(level), msg))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = addon_init.EXPORT_OT_openskp.execute(_DummyOp(), bpy.context)
+            assert res == {"FINISHED"}, res
+            assert len(reports) == 1, reports
+            assert reports[0][0] == {"WARNING"}, reports
+            assert "2 scenes skipped" in reports[0][1], reports
+        finally:
+            openskp.create = orig_create
+
+    _reset_clean_scene()
+    print("test_export_reports_skipped_scenes: OK")
+
+
+def test_export_annotations():
+    """Verifies imported SketchUp texts and linear dimensions export via
+    ``add_text`` and ``add_dimension`` with their tags, leader vectors, 3D
+    dimension offsets, custom labels, and owning component definitions —
+    including nested, rotated, mirrored, far-origin (>100 m), mixed
+    face+curve+annotation, and annotation-only component placements, Blender
+    text edits, explicit selection, and real SketchUp fixtures."""
+    import math
+    import tempfile
+    import openskp
+    from openskp._core import multiply_matrices, transform_point
+
+    import_skp = _load_module("import_skp")
+
+    def xform_vec(vec, m13):
+        s = m13[12] if len(m13) > 12 else 1.0
+        vx, vy, vz = vec
+        return (
+            (m13[0] * vx + m13[1] * vy + m13[2] * vz) * s,
+            (m13[3] * vx + m13[4] * vy + m13[5] * vz) * s,
+            (m13[6] * vx + m13[7] * vy + m13[8] * vz) * s,
+        )
+
+    def collect_world_annots(model):
+        """Walks root + recursive instances returning world-space lists of
+        texts ``(text, anchor_in, label_in, layer)`` and linear dimensions
+        ``(p1_in, p2_in, offset_in, text_override, layer)``."""
+        texts = []
+        dims = []
+        ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+        def walk(defn, world_m, inherited_layer):
+            for t in defn.texts:
+                if t.point is None or getattr(t, "leader_type", 2) == 0:
+                    continue
+                anchor = transform_point(t.point, world_m)
+                ld = getattr(t, "leader", None) or (0.0, 0.0, 0.0)
+                ld_w = xform_vec(ld, world_m)
+                label = tuple(a + l_c for a, l_c in zip(anchor, ld_w))
+                ly = t.layer or inherited_layer or ""
+                if ly == "Layer0":
+                    ly = ""
+                texts.append((t.text, anchor, label, ly))
+            for d in defn.dimensions:
+                if d.a is None or d.b is None:
+                    continue
+                p1 = transform_point(d.a, world_m)
+                p2 = transform_point(d.b, world_m)
+                ov = getattr(d, "offset_vector", None)
+                ov_w = xform_vec(ov, world_m) if ov is not None else (0.0, 0.0, 0.0)
+                ly = d.layer or inherited_layer or ""
+                if ly == "Layer0":
+                    ly = ""
+                dims.append((p1, p2, ov_w, d.text or "", ly))
+            for inst in defn.instances:
+                child = model.definitions.get(inst.ref_idx)
+                if child is None or inst.hidden:
+                    continue
+                child_layer = inst.layer if (inst.layer and inst.layer != "Layer0") else inherited_layer
+                walk(child, multiply_matrices(world_m, inst.matrix), child_layer)
+
+        walk(model.root, ident, "")
+        return texts, dims
+
+    def vdist(a, b):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+    def assert_world_annots_match(got_t, got_d, want_t, want_d, label="", tol=5e-2):
+        assert len(got_t) == len(want_t), (label, len(got_t), len(want_t), got_t, want_t)
+        used = [False] * len(got_t)
+        for wt_text, wt_a, wt_l, wt_ly in want_t:
+            match = None
+            for i, (gt_text, gt_a, gt_l, gt_ly) in enumerate(got_t):
+                if used[i] or gt_text != wt_text or gt_ly != wt_ly:
+                    continue
+                if vdist(gt_a, wt_a) < tol and vdist(gt_l, wt_l) < tol:
+                    match = i
+                    break
+            assert match is not None, (label, "missing text", (wt_text, wt_a, wt_l, wt_ly), got_t)
+            used[match] = True
+
+        assert len(got_d) == len(want_d), (label, len(got_d), len(want_d), got_d, want_d)
+        used_d = [False] * len(got_d)
+        for wp1, wp2, wov, wtxt, wly in want_d:
+            match = None
+            for i, (gp1, gp2, gov, gtxt, gly) in enumerate(got_d):
+                if used_d[i] or gtxt != wtxt or gly != wly:
+                    continue
+                same_dir = vdist(gp1, wp1) < tol and vdist(gp2, wp2) < tol
+                rev_dir = vdist(gp1, wp2) < tol and vdist(gp2, wp1) < tol
+                if (same_dir or rev_dir) and vdist(gov, wov) < tol:
+                    match = i
+                    break
+            assert match is not None, (label, "missing dim", (wp1, wp2, wov, wtxt, wly), got_d)
+            used_d[match] = True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "annots_src.skp")
+        b = openskp.create()
+        lay_notes = b.add_layer("Notes")
+        lay_dims = b.add_layer("Dims")
+
+        with b.add_component_definition("Panel") as panel_def:
+            panel_def.add_face([(0, 0, 0), (24, 0, 0), (24, 12, 0), (0, 12, 0)])
+            panel_def.add_polyline([(0, 0, 2), (24, 12, 2)])
+            panel_def.add_text("Panel corner", (24, 12, 0), (6, 4, 8), layer=lay_notes)
+            panel_def.add_dimension(
+                (0, 0, 0), (24, 0, 0), offset_vector=(0, -6, 0), layer=lay_dims, text="Panel W"
+            )
+
+        c45 = math.cos(math.radians(45.0))
+        s45 = math.sin(math.radians(45.0))
+        with b.add_component_definition("Assembly") as asm_def:
+            asm_def.add_face([(0, 0, 0), (80, 0, 0), (80, 40, 0), (0, 40, 0)])
+            asm_def.add_text("Assembly ref", (10, 20, 0), (5, 5, 12), layer=lay_notes)
+            asm_def.add_dimension((0, 0, 0), (80, 0, 0), offset_vector=(0, 10, 2), layer=lay_dims)
+            asm_def.add_instance(
+                panel_def,
+                name="PanelRot",
+                translation=(10.0, 5.0, 2.0),
+                matrix3x3=(c45, -s45, 0.0, s45, c45, 0.0, 0.0, 0.0, 1.0),
+            )
+            asm_def.add_instance(
+                panel_def,
+                name="PanelMirrored",
+                translation=(70.0, 5.0, 2.0),
+                matrix3x3=(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            )
+
+        with b.add_component_definition("NoteBlock") as note_def:
+            note_def.add_text("Callout only", (4, 4, 0), (3, -5, 6), layer=lay_notes)
+            note_def.add_dimension((0, 0, 0), (16, 0, 0), offset_vector=(0, 5, 0), layer=lay_dims)
+
+        # Component drawn >100 m from its own origin (mesh_origin in openskp 1.10.0).
+        with b.add_component_definition("FarPad") as far_def:
+            far_def.add_face([(5000, 0, 0), (5024, 0, 0), (5024, 12, 0), (5000, 12, 0)])
+            far_def.add_text("Far corner", (5024, 12, 0), (4, 4, 6), layer=lay_notes)
+            far_def.add_dimension((5000, 0, 0), (5024, 0, 0), offset_vector=(0, -5, 0), layer=lay_dims)
+
+        # Root annotations (leader text on Notes, point text on default Layer0,
+        # 3D offset auto-measured dim on Dims, and custom "<>" override dim).
+        b.add_text("Root leader", (5, 5, 0), (10, 8, 14), layer=lay_notes)
+        b.add_text("Root pin", (30, 15, 2), (0, 0, 0), display_leader=False)
+        b.add_dimension((0, 0, 0), (48, 0, 0), offset_vector=(0, 12, 4), layer=lay_dims)
+        b.add_dimension((0, 0, 0), (0, 36, 0), offset=0.0, layer=lay_dims, text="Clear <>")
+
+        b.add_instance(asm_def, name="AsmA", translation=(0.0, 60.0, 0.0))
+        # Second Assembly placement: rotated 90 deg around Z and mirrored in X.
+        b.add_instance(
+            asm_def,
+            name="AsmB_RotMirror",
+            translation=(200.0, 60.0, 0.0),
+            matrix3x3=(0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        )
+        b.add_instance(
+            note_def,
+            name="NoteBlockInst",
+            translation=(-40.0, 20.0, 5.0),
+            matrix3x3=(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        )
+        b.add_instance(
+            far_def,
+            name="FarPadInst",
+            translation=(20.0, -30.0, 4.0),
+            matrix3x3=(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        )
+
+        with open(src, "wb") as f:
+            f.write(b.to_bytes())
+
+        orig = openskp.SkpFile.open(src).parse()
+        want_t, want_d = collect_world_annots(orig)
+        assert len(want_t) == 10 and len(want_d) == 10, (len(want_t), len(want_d))
+
+        # 1. Round-trip with keep_hierarchy=True for both collection instances and linked duplicates.
+        for linked_dups in (False, True):
+            _reset_clean_scene()
+            import_skp.import_skp(
+                src, bpy.context, keep_hierarchy=True, linked_duplicates=linked_dups, import_annotations=True
+            )
+            bpy.context.view_layer.update()
+
+            out = os.path.join(tmp, f"annots_out_hier_{int(linked_dups)}.skp")
+            st = export_skp.export_skp(out, bpy.context)
+            assert st["faces_skipped"] == 0 and st["annotations_skipped"] == 0, st
+            parsed = openskp.SkpFile.open(out).parse()
+            got_t, got_d = collect_world_annots(parsed)
+            assert_world_annots_match(got_t, got_d, want_t, want_d, label=f"hier_linked={linked_dups}")
+
+            # Component definitions must NOT duplicate annotations across rotated/mirrored instances,
+            # and Panel must retain both its loose polyline and its annotations in one definition.
+            defs_by_name = {d.name: d for d in parsed.definitions.values()}
+            for want_name in ("Panel", "Assembly", "NoteBlock", "FarPad"):
+                assert want_name in defs_by_name, (linked_dups, want_name, list(defs_by_name))
+            assert len(defs_by_name["Panel"].texts) == 1 and len(defs_by_name["Panel"].dimensions) == 1
+            assert len(defs_by_name["Panel"].edges) >= 5, (linked_dups, len(defs_by_name["Panel"].edges))
+            assert len(defs_by_name["Assembly"].texts) == 1 and len(defs_by_name["Assembly"].dimensions) == 1
+            assert len(defs_by_name["NoteBlock"].texts) == 1 and len(defs_by_name["NoteBlock"].dimensions) == 1
+            assert len(defs_by_name["FarPad"].texts) == 1 and len(defs_by_name["FarPad"].dimensions) == 1
+            assert len(parsed.root.texts) == 2 and len(parsed.root.dimensions) == 2
+
+            # Verify tags preserved on both root and component annotations.
+            assert {t.layer for t in parsed.root.texts} == {"Notes", ""}
+            assert {d.layer for d in parsed.root.dimensions} == {"Dims"}
+            assert defs_by_name["Panel"].texts[0].layer == "Notes"
+            assert defs_by_name["Panel"].dimensions[0].layer == "Dims"
+
+        # 2. Flat import (keep_hierarchy=False, linked_duplicates=False): all annotations
+        # export at root in exact world positions with their tags.
+        _reset_clean_scene()
+        import_skp.import_skp(
+            src, bpy.context, keep_hierarchy=False, linked_duplicates=False, import_annotations=True
+        )
+        bpy.context.view_layer.update()
+        out_flat = os.path.join(tmp, "annots_out_flat.skp")
+        export_skp.export_skp(out_flat, bpy.context)
+        parsed_flat = openskp.SkpFile.open(out_flat).parse()
+        got_tf, got_df = collect_world_annots(parsed_flat)
+        assert_world_annots_match(got_tf, got_df, want_t, want_d, label="flat")
+
+        # 3. Editing a text body and a dimension text override in Blender carries through on export.
+        edited_text = next(
+            o for o in bpy.data.objects if o.type == "FONT" and o.data.body == "Root leader"
+        )
+        edited_text.data.body = "Updated leader"
+        edited_dim_txt = next(
+            o
+            for o in bpy.data.objects
+            if o.type == "FONT"
+            and o.get("sketchup_annotation") == "dimension_text"
+            and o.get("sketchup_text_override") == "Clear <>"
+        )
+        edited_dim_txt.data.body = "Doorway 914mm"
+        bpy.context.view_layer.update()
+        out_edit = os.path.join(tmp, "annots_out_edited.skp")
+        export_skp.export_skp(out_edit, bpy.context)
+        parsed_edit = openskp.SkpFile.open(out_edit).parse()
+        assert any(t.text == "Updated leader" for t in parsed_edit.root.texts)
+        assert any(d.text == "Doorway 914mm" for d in parsed_edit.root.dimensions)
+
+        # 4. Real SketchUp fixtures round-trip (annotations_2017.skp, annotations_2021.skp,
+        # text_labels_2018.skp, capilla_quiroz_v17.skp).
+        fixtures_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+        for fname in (
+            "annotations_2017.skp",
+            "annotations_2021.skp",
+            "text_labels_2018.skp",
+            "capilla_quiroz_v17.skp",
+        ):
+            fpath = os.path.join(fixtures_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            orig_f = openskp.SkpFile.open(fpath).parse()
+            _reset_clean_scene()
+            st_imp = import_skp.import_skp(fpath, bpy.context, keep_hierarchy=True, import_annotations=True)
+            bpy.context.view_layer.update()
+            out_f = os.path.join(tmp, f"rt_{fname}")
+            st_exp = export_skp.export_skp(out_f, bpy.context)
+            assert st_exp["annotations_skipped"] == 0, (fname, st_exp)
+            parsed_f = openskp.SkpFile.open(out_f).parse()
+            rt_t, rt_d = collect_world_annots(parsed_f)
+            assert len(rt_t) == st_imp["texts_imported"], (fname, len(rt_t), st_imp)
+            assert len(rt_d) == st_imp["dimensions_imported"], (fname, len(rt_d), st_imp)
+            if fname in ("annotations_2017.skp", "annotations_2021.skp"):
+                assert any(t[0] == "Apex label" for t in rt_t), (fname, rt_t)
+                assert any(d.name == "Beam" and len(d.dimensions) == 1 for d in parsed_f.definitions.values()), (
+                    fname, [(d.name, len(d.dimensions)) for d in parsed_f.definitions.values()]
+                )
+            elif fname == "text_labels_2018.skp":
+                orig_names = sorted(t.text for t in orig_f.root.texts)
+                assert sorted(t[0] for t in rt_t) == orig_names, (rt_t, orig_names)
+
+    _reset_clean_scene()
+    print("test_export_annotations: OK")
+
+
 if __name__ == "__main__":
     main()
     test_layer_export()
@@ -3319,3 +3684,5 @@ if __name__ == "__main__":
     test_export_same_paint_on_both_sides()
     test_export_loose_edges_and_curves()
     test_export_scenes()
+    test_export_reports_skipped_scenes()
+    test_export_annotations()
