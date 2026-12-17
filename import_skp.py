@@ -1140,6 +1140,12 @@ def _align_curves_with_mesh_origins(scene):
             curve.points_m = [(x - ox, y - oy, z - oz) for x, y, z in curve.points_m]
 
 
+# Blender draws every empty as a black cross, 1 m to each side unless told otherwise.
+# A model has one for each placed part, often hundreds, which covered it in black
+# lines (freecad-openskp#62). The part itself still shows where it is and can be clicked.
+_PLACEMENT_EMPTY_SIZE = 0.01
+
+
 def _build_curve_datablock(name, resource, zup_vertices=False):
     """Builds one edges-only ``bpy.types.Mesh`` datablock from an
     ``InstancedCurveResource``, welding shared endpoints where loose-edge runs
@@ -1327,6 +1333,7 @@ def _place_node(
         empty = bpy.data.objects.new(node.name or node.mesh_resource_id, None)
         empty.instance_type = "COLLECTION"
         empty.instance_collection = coll
+        empty.empty_display_size = _PLACEMENT_EMPTY_SIZE
         place(empty, own_parent)
         if keep_hierarchy and not is_root and rep_parent is None:
             rep_parent = (empty, world_bl)
@@ -1341,6 +1348,7 @@ def _place_node(
         )
         curve_empty.instance_type = "COLLECTION"
         curve_empty.instance_collection = curve_coll
+        curve_empty.empty_display_size = _PLACEMENT_EMPTY_SIZE
         place(curve_empty, own_parent)
         if keep_hierarchy and not is_root and rep_parent is None:
             rep_parent = (curve_empty, world_bl)
