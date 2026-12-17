@@ -1027,6 +1027,20 @@ def check_hierarchy(fixture_name, expected_groups):
     return nested
 
 
+def check_placement_empties_are_small():
+    """Every empty the import makes is drawn as a black cross, so a model with
+    hundreds of parts must not get one of Blender's default 1 m size for each
+    (freecad-openskp#62)."""
+    for keep_hierarchy in (True, False):
+        before = set(bpy.data.objects)
+        import_skp.import_skp(os.path.join(FIXTURES_DIR, "capilla_quiroz_v17.skp"), keep_hierarchy=keep_hierarchy)
+        empties = [o for o in set(bpy.data.objects) - before if o.type == "EMPTY"]
+        assert any(o.instance_collection for o in empties), "no placed parts to check"
+        big = [(o.name, o.empty_display_size) for o in empties if o.empty_display_size > 0.1 + 1e-6]
+        assert not big, f"{len(big)} of {len(empties)} empties are drawn large, for example {big[:3]}"
+        print(f"check_placement_empties_are_small(keep_hierarchy={keep_hierarchy}): OK ({len(empties)} empties)")
+
+
 def check_nesting_tree():
     """nesting_2021.skp: groups Outer > Shelf > Inner, each with its own faces."""
     nested = check_hierarchy("nesting_2021.skp", expected_groups=2)
@@ -3101,6 +3115,7 @@ def main():
     check_original_textures_are_loaded()
     check_hierarchy("capilla_quiroz_v17.skp", expected_groups=0)
     check_nesting_tree()
+    check_placement_empties_are_small()
     check_linked_duplicates_off_matches_main()
     check_linked_duplicates_import()
     check_unpainted_faces_style_and_tag_colours()
