@@ -35,6 +35,7 @@ Everything it needs is bundled, so it works offline right after you install it.
 - [Troubleshooting](#troubleshooting)
 - [How it's tested](#how-its-tested)
 - [Related projects](#related-projects)
+- [Custom work](#custom-work)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -322,6 +323,23 @@ workflow (Bonsai included) can use it through the normal **File → Import** and
 **File → Export** menus. That approach was suggested by an IfcOpenShell
 maintainer in
 [IfcOpenShell/IfcOpenShell#9481](https://github.com/IfcOpenShell/IfcOpenShell/issues/9481).
+
+## Custom work
+
+This add-on is free, and bug reports stay free: use the
+[issue tracker](https://github.com/iamahsanmehmood/blender-openskp/issues).
+
+If you need something it does not do, I take paid work:
+
+- a custom Blender add-on or Python script for your studio's workflow;
+- a batch pipeline that turns SketchUp files into Blender scenes, renders or
+  other formats;
+- SketchUp import and export inside your own tool, built on
+  [OpenSKP](https://github.com/iamahsanmehmood/openskp).
+
+Reach me on [Upwork](https://www.upwork.com/freelancers/~013b870f45cd7e4345) or
+[Fiverr](https://www.fiverr.com/me_ahsanmehmood). Say what you have and what you
+need, and I'll reply with a fixed price.
 
 ## Contributing
 
