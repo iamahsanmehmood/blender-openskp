@@ -1,0 +1,54 @@
+# Copies the download count from the add-on's Blender Extensions page into a small
+# JSON file on the `badges` branch, once a day. The README badge reads that file
+# through shields.io, which can't read the Extensions page itself.
+name: badges
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: badges
+  cancel-in-progress: false
+
+jobs:
+  extensions-downloads:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read the download count from Blender Extensions
+        run: |
+          python3 - <<'PY'
+          import json, re, urllib.request
+          url = "https://extensions.blender.org/add-ons/openskp-import-export/"
+          req = urllib.request.Request(url, headers={"User-Agent": "blender-openskp-badge"})
+          html = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+          m = re.search(r"Downloads\s*</dt>\s*<dd>\s*([\d,]+)\s*</dd>", html)
+          if not m:
+              raise SystemExit("The download count was not found on the Extensions page; its layout may have changed.")
+          n = int(m.group(1).replace(",", ""))
+          shown = f"{n / 1000:.1f}k".replace(".0k", "k") if n >= 1000 else str(n)
+          badge = {"schemaVersion": 1, "label": "Blender Extensions", "message": f"{shown} downloads",
+                   "color": "e87d0d", "namedLogo": "blender", "logoColor": "white"}
+          with open("extensions-downloads.json", "w") as f:
+              json.dump(badge, f)
+          print(f"{n} downloads -> {badge['message']}")
+          PY
+      - name: Save it on the badges branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q out
+          cd out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin badges; then git checkout -q -b badges FETCH_HEAD; else git checkout -q --orphan badges; fi
+          cp ../extensions-downloads.json .
+          git add extensions-downloads.json
+          if git diff --cached --quiet; then echo "Unchanged."; exit 0; fi
+          git commit -q -m "badge: Blender Extensions downloads"
+          git push -q origin badges
