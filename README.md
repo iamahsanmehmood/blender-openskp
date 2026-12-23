@@ -4,6 +4,7 @@
 [![Latest release](https://img.shields.io/github/v/release/iamahsanmehmood/blender-openskp?label=release)](https://github.com/iamahsanmehmood/blender-openskp/releases/latest)
 [![Blender Extensions downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fiamahsanmehmood%2Fblender-openskp%2Fbadges%2Fextensions-downloads.json)](https://extensions.blender.org/add-ons/openskp-import-export/)
 [![GitHub downloads](https://img.shields.io/github/downloads/iamahsanmehmood/blender-openskp/total?label=GitHub%20downloads)](https://github.com/iamahsanmehmood/blender-openskp/releases)
+[![Views](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fiamahsanmehmood%2Fopenskp%2Fbadges%2Fviews-blender-openskp.json)](https://github.com/iamahsanmehmood/openskp/blob/badges/views-history.json)
 [![GitHub Stars](https://img.shields.io/github/stars/iamahsanmehmood/blender-openskp?style=social)](https://github.com/iamahsanmehmood/blender-openskp)
 
 Open SketchUp (`.skp`) files in Blender, and save Blender scenes as `.skp`,
